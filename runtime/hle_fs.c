@@ -1779,6 +1779,137 @@ HLE(_ZN2nn2fs15DeleteDirectoryEPKc) {
     c->x[0] = RemoveDirectoryA(path) ? 0 : R_PATH_NOT_FOUND;
 }
 
+/* ---- PMD port: the rest of nn::fs that a Unity game uses ---------------------------
+ * The console's own code for these goes to the file system service (fsp-srv), which is not
+ * there. A save's files go through the journal as the others above do: a rename is a copy into
+ * the working folder and a delete, so nothing reaches the committed save before Commit. */
+#define R_TARGET_NOT_FOUND RESULT(2, 1002)
+
+static u32 save_rename_file(struct Mount *m, const char *from, const char *to) {
+    char a[512], b[512], src[1024], dst[1024];
+    u32 r = save_rel(m, from, a, sizeof a);
+    if (!r) r = save_rel(m, to, b, sizeof b);
+    if (r) return r;
+    if (!a[0] || view(m, a, src, sizeof src) != 1) return R_PATH_NOT_FOUND;
+    if (!b[0] || view(m, b, dst, sizeof dst)) return R_PATH_EXISTS;
+    if (!view_parent_is_dir(m, b)) return R_PATH_NOT_FOUND;
+    join(dst, sizeof dst, m->work, b);
+    make_parents(dst);
+    if (!copy_file(src, dst)) return R_HOST_FAILURE;
+    return save_delete(m, from, 0);
+}
+
+/* A folder of a save and all in it: moved to `to`, or (to NULL) deleted; keep: the folder itself stays. */
+static u32 save_tree(struct Mount *m, const char *from, const char *to, int keep, int depth) {
+    Handle h = {0};
+    char sub[512], dest[512];
+    if (depth > 32) return R_HOST_FAILURE;
+    if (to) { u32 made = save_create(m, to, 0, 1); if (made) return made; }
+    u32 r = save_list(m, from, LIST_DIRS | LIST_FILES, &h);
+    for (i64 k = 0; !r && k < h.count; k++) {
+        snprintf(sub, sizeof sub, "%s/%s", from, h.names[k]);
+        if (to) snprintf(dest, sizeof dest, "%s/%s", to, h.names[k]);
+        if (h.types[k] == DIR_ENTRY) r = save_tree(m, sub, to ? dest : NULL, 0, depth + 1);
+        else r = to ? save_rename_file(m, sub, dest) : save_delete(m, sub, 0);
+    }
+    listing_free(&h);
+    return r || keep ? r : save_delete(m, from, 1);
+}
+
+HLE(_ZN2nn2fs18IsSaveDataExistingENS_13ApplicationIdERKNS_7account3UidE) {   /* another program's save (a trial's): none here */
+    ready();
+    c->x[0] = 0;
+}
+HLE(_ZN2nn2fs21MountSaveDataReadOnlyEPKcNS_13ApplicationIdERKNS_7account3UidE) { ready(); c->x[0] = R_TARGET_NOT_FOUND; }
+HLE(_ZN2nn2fs17MountAddOnContentEPKciPvm) { ready(); c->x[0] = R_TARGET_NOT_FOUND; }   /* (no add-on content is installed) */
+HLE(_ZN2nn2fs31QueryMountAddOnContentCacheSizeEPmi) { ready(); st64(c->x[0], 0x1000); c->x[0] = 0; }
+HLE(_ZN2nn2fs25EnableGlobalFileDataCacheEPvm) { (void)c; }
+
+HLE(_ZN2nn2fs8ReadFileENS0_10FileHandleElPvmRKNS0_10ReadOptionE) {   /* (handle, offset, buffer, size, option): all or nothing */
+    Handle *h = get_handle(c->x[0]);
+    if (!h) { c->x[0] = R_INVALID_HANDLE; return; }
+    u64 n = read_at(h, (i64)c->x[1], P(void, c->x[2]), c->x[3]);
+    c->x[0] = n == c->x[3] ? 0 : R_OUT_OF_RANGE;
+}
+HLE(_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvmRKNS0_10ReadOptionE) {   /* (read*, handle, offset, buffer, size, option) */
+    Handle *h = get_handle(c->x[1]);
+    if (!h) { c->x[0] = R_INVALID_HANDLE; return; }
+    u64 n = read_at(h, (i64)c->x[2], P(void, c->x[3]), c->x[4]);
+    if (n == ~0ull) { c->x[0] = R_OUT_OF_RANGE; return; }
+    st64(c->x[0], n);
+    c->x[0] = 0;
+}
+HLE(_ZN2nn2fs9FlushFileENS0_10FileHandleE) {
+    Handle *h = get_handle(c->x[0]);
+    if (!h) { c->x[0] = R_INVALID_HANDLE; return; }
+    if (h->host && (h->mode & OPEN_WRITE)) FlushFileBuffers(h->host);
+    c->x[0] = 0;
+}
+HLE(_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl) {
+    Handle *h = get_handle(c->x[0]);
+    if (!h || !h->host || !(h->mode & OPEN_WRITE)) { c->x[0] = R_INVALID_HANDLE; return; }
+    LARGE_INTEGER size;
+    size.QuadPart = (i64)c->x[1];
+    c->x[0] = SetFilePointerEx(h->host, size, NULL, FILE_BEGIN) && SetEndOfFile(h->host) ? 0 : R_HOST_FAILURE;
+}
+HLE(_ZN2nn2fs15GetFileOpenModeENS0_10FileHandleE) {
+    Handle *h = get_handle(c->x[0]);
+    c->x[0] = h ? (u64)h->mode : 0;
+}
+HLE(_ZN2nn2fs6CommitEPKPKci) {   /* (mount names, count): each one's save committed */
+    ready();
+    u32 r = 0;
+    EnterCriticalSection(&jlock);
+    for (u32 i = 0; !r && i < (u32)c->x[1]; i++) {
+        struct Mount *m = mount_named(P(char, ld64(c->x[0] + 8ull * i)));
+        r = !m ? R_NOT_MOUNTED : m->kind == M_SAVE ? journal_commit(m) : 0;
+    }
+    LeaveCriticalSection(&jlock);
+    c->x[0] = r;
+}
+
+/* (both paths in one mount, as the console requires) */
+static void pmd_rename(Cpu *c, int dir) {
+    const char *from, *to;
+    ready();
+    struct Mount *m = find_mount(P(char, c->x[0]), &from), *m2 = find_mount(P(char, c->x[1]), &to);
+    if (!m || m != m2 || m->kind == M_ROM) { c->x[0] = !m || !m2 ? R_NOT_MOUNTED : R_UNSUPPORTED; return; }
+    if (m->kind == M_SAVE) {
+        EnterCriticalSection(&jlock);
+        c->x[0] = dir ? save_tree(m, from, to, 0, 0) : save_rename_file(m, from, to);
+        LeaveCriticalSection(&jlock);
+        return;
+    }
+    char a[1024], b[1024];
+    host_path(a, sizeof a, m, from);
+    host_path(b, sizeof b, m, to);
+    if (attributes(b) != INVALID_FILE_ATTRIBUTES) { c->x[0] = R_PATH_EXISTS; return; }
+    c->x[0] = (dir ? is_dir(a) : is_file(a)) && MoveFileA(a, b) ? 0 : R_PATH_NOT_FOUND;
+}
+HLE(_ZN2nn2fs10RenameFileEPKcS2_) { pmd_rename(c, 0); }
+HLE(_ZN2nn2fs15RenameDirectoryEPKcS2_) { pmd_rename(c, 1); }
+
+static void pmd_delete_tree(Cpu *c, int keep) {   /* keep: the folder stays, emptied (CleanDirectoryRecursively) */
+    const char *rest;
+    ready();
+    struct Mount *m = find_mount(P(char, c->x[0]), &rest);
+    if (!m || m->kind == M_ROM) { c->x[0] = m ? R_UNSUPPORTED : R_NOT_MOUNTED; return; }
+    if (m->kind == M_SAVE) {
+        EnterCriticalSection(&jlock);
+        c->x[0] = save_tree(m, rest, NULL, keep, 0);
+        LeaveCriticalSection(&jlock);
+        return;
+    }
+    char path[1024];
+    host_path(path, sizeof path, m, rest);
+    if (!is_dir(path)) { c->x[0] = R_PATH_NOT_FOUND; return; }
+    remove_tree(path);
+    if (keep) CreateDirectoryA(path, NULL);
+    c->x[0] = 0;
+}
+HLE(_ZN2nn2fs26DeleteDirectoryRecursivelyEPKc) { pmd_delete_tree(c, 0); }
+HLE(_ZN2nn2fs25CleanDirectoryRecursivelyEPKc) { pmd_delete_tree(c, 1); }
+
 /* ---- directories ----------------------------------------------------------------- */
 static void listing_add(Handle *h, const char *name, size_t len, int type, u64 size) {
     if (h->list_failed) return;

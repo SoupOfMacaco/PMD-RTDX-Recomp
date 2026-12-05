@@ -34,6 +34,8 @@ back), @X@ before an exit.
 """
 import re
 
+import game_config
+
 CALLER_SAVED = set(range(0, 19)) | {30}
 SP = 31                       # bit for SP in the register masks
 ALL = (1 << 32) - 1
@@ -80,7 +82,9 @@ def apply(body, labels, careful, exact=False):
         used |= mask(int(r) for r in RE_USE.findall(s)) | ((1 << SP) if RE_SP_USE.search(s) else 0)
         targets = [index[int(t, 16)] for t in RE_GOTO.findall(s) if int(t, 16) in index]
         succ.append(targets)
-    spillable = ALL if careful else (CALLER_MASK | FP_SP)
+    # (game_config.GC_ROOTS: a garbage collector reads the guest stack and registers for references,
+    # so every function is careful - a reference only in a local here would be an object freed in use)
+    spillable = ALL if careful or game_config.GC_ROOTS else (CALLER_MASK | FP_SP)
 
     # forward dataflow: registers whose local may differ from the context at each statement
     dirty = [None] * n

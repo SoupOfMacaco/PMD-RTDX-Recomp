@@ -28,7 +28,13 @@ HLE(_ZN2nn2oe10InitializeEv) {
     u64 event = rt_callsym(c, "_ZN2nn2oe27GetNotificationMessageEventEv", 0);
     rt_callsym(c, CREATE_SYSTEM_EVENT, 3, event, 1 /* auto clear */, 0);
 }
-HLE(_ZN2nn2oe16GetOperationModeEv) { c->x[0] = 1; }                 /* docked: TV output */
+/* PMD port: SSBU_HANDHELD=1: the console out of its dock, its own 1280x720 screen (with SSBU_VI_SIZE) */
+static int handheld(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("SSBU_HANDHELD"); v = e && *e == '1'; }
+    return v;
+}
+HLE(_ZN2nn2oe16GetOperationModeEv) { c->x[0] = handheld() ? 0 : 1; }   /* docked: TV output */
 HLE(_ZN2nn2oe20GetCurrentFocusStateEv) { c->x[0] = 1; }             /* in focus */
 HLE(_ZN2nn2oe25TryPopNotificationMessageEPj) { c->x[0] = 0; }       /* no messages */
 /* The game's language: SSBU_LANGUAGE, else display.ini's language (the settings menu writes it;
@@ -108,7 +114,10 @@ HLE(_ZN2nn2oe28SetResumeNotificationEnabledEb) { (void)c; }
 HLE(_ZN2nn2oe44SetPerformanceModeChangedNotificationEnabledEb) { (void)c; }
 HLE(_ZN2nn2oe38SetUserInactivityDetectionTimeExtendedEb) { (void)c; }
 HLE(_ZN2nn2oe27SetPerformanceConfigurationEi) { (void)c; }
-HLE(_ZN2nn2oe18GetPerformanceModeEv) { c->x[0] = 1; }                /* Boost: docked, as GetOperationMode says */
+HLE(_ZN2nn2oe18GetPerformanceModeEv) { c->x[0] = handheld() ? 0 : 1; }   /* Boost: docked, as GetOperationMode says */
+/* (where the console would keep a last message of a dying program: nothing reads it here, and the
+ * console's own code writes it into a process structure that is not there) */
+HLE(_ZN2nn2os21SetDyingMessageRegionEmm) { (void)c; }
 HLE(_ZN2nn2oe17EnableCrashReportEv) { (void)c; }
 HLE(_ZN2nn2oe18DisableCrashReportEv) { (void)c; }
 

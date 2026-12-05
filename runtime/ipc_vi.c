@@ -26,8 +26,21 @@ void test_fight_presented(void);   /* (hle_fight_test.c) SSBU_DEBUG_END's count 
 #define DISPLAY_ID 1
 #define LAYER_ID 1
 #define BINDER_ID 1
-#define WIDTH 1920
-#define HEIGHT 1080
+/* PMD port: the display's size as the game is told it. SSBU_VI_SIZE=<width>x<height> (1280x720: the
+ * console's own screen, with SSBU_HANDHELD=1 in hle_env.c); else the docked 1920x1080. */
+static u32 vi_size(int height) {
+    static u32 w, h;
+    if (!w) {
+        const char *e = getenv("SSBU_VI_SIZE");
+        unsigned a = 0, b = 0;
+        if (e && sscanf(e, "%ux%u", &a, &b) == 2 && a >= 320 && a <= 7680 && b >= 180 && b <= 4320) { h = b; w = a; }
+        else { h = 1080; w = 1920; }
+        if (e) fprintf(stderr, "[display] the game is told a %ux%u display (SSBU_VI_SIZE)\n", w, h);
+    }
+    return height ? h : w;
+}
+#define WIDTH vi_size(0)
+#define HEIGHT vi_size(1)
 #define SLOTS 64
 _Static_assert(SLOTS <= 64, "the slot masks (freemask, ll_held) are u64");
 

@@ -92,6 +92,7 @@
     X(TEX, "11000-----------") X(TEXS, "1101-00---------") X(TLD4, "110010----------") X(TLD4S, "11011111-0------") \
     X(TLDS, "1101-01---------") X(TXQ, "1101111101001---") \
     X(VOTE, "0101000011011---") X(VOTE_vtg, "0101000011100---") \
+    X(SHFL, "1110111100010---") X(FSWZADD, "0101000011111---") \
     X(XMAD_reg, "0101101100------") X(XMAD_rc, "010100010-------") X(XMAD_cr, "0100111---------") X(XMAD_imm, "0011011-00------")
 
 enum {
@@ -1454,6 +1455,20 @@ static void emit_insn(Ctx *c, const Insn *in) {
     case OP_TLDS: emit_tlds(c, in); break;
     case OP_DEPBAR: case OP_NOP: case OP_BAR: case OP_MEMBAR: case OP_VOTE_vtg: break;
     case OP_VOTE: set_u(c, d, "0xFFFFFFFFu"); break;
+    /* PMD port: screen-space derivatives, which the console's shader compiler writes as a pair. SHFL
+     * reads a register's value in the neighbouring pixel of the 2x2 quad; FSWZADD then adds and
+     * subtracts the two by the pixel's place in the quad: swizzle 0x99 is the difference across x,
+     * 0xA5 across y. Here SHFL passes the value on and FSWZADD takes the host's own derivative of it,
+     * which is the same difference. (Unity's shaders use them for text, edges and blurs.) */
+    case OP_SHFL: set_u(c, d, R(c, ra)); break;
+    case OP_FSWZADD: {
+        u32 swizzle = BITS(w, 28, 8);
+        const char *b = F(c, BITS(w, 20, 8));
+        if (swizzle == 0x99) set_f(c, d, tmp("ddx_fine(%s)", b));
+        else if (swizzle == 0xA5) set_f(c, d, tmp("ddy_fine(%s)", b));
+        else unsupported(c, in, "FSWZADD swizzle");
+        break;
+    }
     default: unsupported(c, in, "instruction"); break;
     }
 }

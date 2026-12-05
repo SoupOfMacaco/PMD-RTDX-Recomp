@@ -1743,6 +1743,39 @@ static void system_call(Cpu *c, u32 n) {
         memcpy(out + 0x310, &tc->fpcr, 4);
         memcpy(out + 0x314, &tc->fpsr, 4);
         memcpy(out + 0x318, &tc->tpidr, 8);
+#ifdef _WIN32
+        {   /* A thread paused in the middle of a recompiled function has its newest values in host
+             * registers and in that function's host frame, not in its Cpu. What looks like a guest heap
+             * address among them is handed to the collector as more of the thread's stack: written just
+             * below its stack pointer, which is reported that much lower. (Extra words there keep an
+             * object alive at worst: the collector is conservative.) */
+            KThread *t = o->thread;
+            CONTEXT hc;
+            hc.ContextFlags = CONTEXT_INTEGER | CONTEXT_CONTROL;
+            if (t->paused && t->host && !t->exited && GetThreadContext(t->host, &hc)) {
+                u64 found[512];
+                u32 n = 0;
+#define GC_ROOT(v) do { u64 v_ = (u64)(v); if (n < 512 && (v_ - ALIAS_BASE < ALIAS_SIZE || v_ - HEAP_BASE < HEAP_LIMIT)) found[n++] = v_; } while (0)
+                const u64 regs[] = {hc.Rax, hc.Rbx, hc.Rcx, hc.Rdx, hc.Rsi, hc.Rdi, hc.Rbp, hc.R8, hc.R9, hc.R10, hc.R11,
+                                    hc.R12, hc.R13, hc.R14, hc.R15};
+                for (u32 i = 0; i < sizeof regs / sizeof *regs; i++) GC_ROOT(regs[i]);
+                MEMORY_BASIC_INFORMATION mi;
+                if (VirtualQuery((void *)(uintptr_t)hc.Rsp, &mi, sizeof mi) && mi.State == MEM_COMMIT && !(mi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+                    u64 end = (u64)(uintptr_t)mi.BaseAddress + mi.RegionSize, lo = hc.Rsp & ~7ull;
+                    if (end > lo + 0x8000) end = lo + 0x8000;
+                    for (u64 a = lo; a + 8 <= end; a += 8) GC_ROOT(*(const u64 *)(uintptr_t)a);
+                }
+#undef GC_ROOT
+                u64 sp = (tc->sp - 8ull * n) & ~15ull;
+                if (n && VirtualQuery(G2H(sp), &mi, sizeof mi) && mi.State == MEM_COMMIT
+                    && (u64)(uintptr_t)mi.BaseAddress + mi.RegionSize >= (u64)(uintptr_t)G2H(tc->sp)) {
+                    memset(G2H(sp), 0, (size_t)(tc->sp - sp));
+                    memcpy(G2H(sp), found, 8ull * n);
+                    memcpy(out + 0xF8, &sp, 8);
+                }
+            }
+        }
+#endif
         x[0] = R_OK;
         break;
     }
