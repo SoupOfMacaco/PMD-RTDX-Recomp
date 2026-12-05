@@ -283,7 +283,7 @@ def manifest_res(path):
         return head + data + b"\0" * (-len(data) % 4)
     with open(path, "wb") as f:
         f.write(entry(0, 0, b"", 0, 0) + entry(24, 1, MANIFEST, 0x1030, 0x0409)
-                + _icon_resources(os.path.join(ROOT, "media", "opensmash.ico")))
+                + _icon_resources(os.path.join(ROOT, "media", "pmd-rtdx-recomp.ico")))
     return path
 
 

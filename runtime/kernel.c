@@ -65,6 +65,7 @@ typedef struct KThread {
     i32 processor;      /* what GetCurrentProcessorNumber answers on it (atomic, as priority) */
     int band;           /* (SSBU_HOST_PRIORITIES) the host priority it has set itself */
     int started, exited, cancelled;
+    int paused;                 /* (SetThreadActivity) held still by another thread: a garbage collector's stop */
     int wait;                   /* WAIT_NONE, or what the thread waits for now */
     struct WaitQueue *queue;    /* (a mutex, a condition variable, an address) the queue it is in */
     struct KThread *qprev, *qnext;   /* its neighbours there */
@@ -1226,6 +1227,18 @@ static DWORD WINAPI thread_main(LPVOID param) {
     exit_thread(t);
 }
 
+/* PMD port: the guest context of the guest thread that runs on a host thread, for a crash report
+ * (read without the lock: the process is stopping). */
+const Cpu *kernel_cpu_of_host_thread(DWORD tid) {
+#ifdef _WIN32
+    for (u32 i = 0; i < nthreads; i++)
+        if (threads[i] && threads[i]->host && !threads[i]->exited && GetThreadId(threads[i]->host) == tid) return threads[i]->cpu;
+#else
+    (void)tid;
+#endif
+    return NULL;
+}
+
 Cpu *kernel_main_thread(u32 *handle) {
     u64 top = STACK_BASE + STACK_SIZE - 0x10000;
     commit(top - MAIN_STACK, MAIN_STACK, "the main stack");
@@ -1689,6 +1702,48 @@ static void system_call(Cpu *c, u32 n) {
         u32 h = new_handle(OBJ_EVENT, NULL);
         objects[index_of(h)].refs = 2;
         x[0] = R_OK; x[1] = h; x[2] = h;
+        break;
+    }
+    /* PMD port: pausing another thread and reading its registers, which a garbage collector does to
+     * stop the world and scan each thread's stack and registers for references (Unity's IL2CPP: Boehm).
+     * The host thread is suspended where it is. Its guest registers are the ones in its Cpu: what the
+     * compiled code holds only in a host register at that instant is not seen. The caller holds the
+     * kernel lock, so the paused thread never does. */
+    case 0x32: {   /* SetThreadActivity(handle, activity): 1 pauses the thread, 0 lets it run again */
+        if (!(o = object_of(c, (u32)x[0], OBJ_THREAD)) || o->thread == me) { x[0] = R_INVALID_HANDLE; break; }
+        KThread *t = o->thread;
+        if ((u32)x[1] == 1 && !t->paused) {
+            t->paused = 1;
+#ifdef _WIN32
+            if (t->host && !t->exited) {
+                CONTEXT hc;
+                hc.ContextFlags = CONTEXT_CONTROL;
+                SuspendThread(t->host);
+                GetThreadContext(t->host, &hc);   /* (returns once the thread has really stopped) */
+            }
+#endif
+        } else if ((u32)x[1] == 0 && t->paused) {
+            t->paused = 0;
+#ifdef _WIN32
+            if (t->host && !t->exited) ResumeThread(t->host);
+#endif
+        }
+        x[0] = R_OK;
+        break;
+    }
+    case 0x33: {   /* GetThreadContext3(context, handle): the registers of a paused thread */
+        if (!(o = object_of(c, (u32)x[1], OBJ_THREAD)) || o->thread == me) { x[0] = R_INVALID_HANDLE; break; }
+        const Cpu *tc = o->thread->cpu;
+        u8 *out = G2H(x[0]);
+        memset(out, 0, 0x320);
+        memcpy(out, tc->x, 31 * 8);                    /* x0-x28, fp, lr */
+        memcpy(out + 0xF8, &tc->sp, 8);
+        memcpy(out + 0x100, &tc->x[30], 8);            /* pc: not kept; where it returns to */
+        memcpy(out + 0x110, tc->v, 32 * 16);
+        memcpy(out + 0x310, &tc->fpcr, 4);
+        memcpy(out + 0x314, &tc->fpsr, 4);
+        memcpy(out + 0x318, &tc->tpidr, 8);
+        x[0] = R_OK;
         break;
     }
     default:

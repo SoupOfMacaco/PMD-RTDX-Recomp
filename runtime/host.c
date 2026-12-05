@@ -1268,6 +1268,16 @@ static _Noreturn void crash_report(EXCEPTION_POINTERS *e, DWORD tid) {
         const CONTEXT *x = e->ContextRecord;
         out("  rax %#llx rcx %#llx rdx %#llx rbx %#llx rsp %#llx rbp %#llx rsi %#llx rdi %#llx\n  r8 %#llx r9 %#llx r10 %#llx r11 %#llx r12 %#llx r13 %#llx r14 %#llx r15 %#llx\n",
             x->Rax, x->Rcx, x->Rdx, x->Rbx, x->Rsp, x->Rbp, x->Rsi, x->Rdi, x->R8, x->R9, x->R10, x->R11, x->R12, x->R13, x->R14, x->R15);
+        {   /* PMD port: the guest's own registers, as its Cpu holds them (a value the compiled code has
+             * only in a host register at this instant is the older one here) */
+            const Cpu *kernel_cpu_of_host_thread(DWORD tid);
+            const Cpu *g = kernel_cpu_of_host_thread(tid);
+            if (g) {
+                out("guest registers:\n");
+                for (int i = 0; i < 31; i++) out("%s x%-2d %#14llx%s", i % 4 ? "" : " ", i, g->x[i], i % 4 == 3 || i == 30 ? "\n" : "");
+                out("  sp  %#14llx\n", g->sp);
+            }
+        }
         MEMORY_BASIC_INFORMATION mi;
         u64 lo = x->Rsp - 0xC0, hi = x->Rsp + 0x80;
         int stack_ok = VirtualQuery((void *)(uintptr_t)lo, &mi, sizeof mi) && mi.State == MEM_COMMIT && !(mi.Protect & (PAGE_GUARD | PAGE_NOACCESS))
@@ -2524,20 +2534,20 @@ static int game_open(int quiet) {
 /* The game is version 13.0.5: its main module's build id (tools/game_version.py MAIN_BUILD_ID, which
  * tests/test_game_version.py checks this against). The build refuses other versions; a game built
  * from one before that (or by hand) says so plainly and stops - not a crash report, not a bug. */
-#define REQUIRED_VERSION "13.0.5"
-#define REQUIRED_MAIN_BUILD "21450C647B8C5940ED5B68218EA128FD3C5D597D"
+/* PMD port: PMD: Rescue Team DX 1.0.2's main (the update's program; nso.py info prints it). */
+#define REQUIRED_VERSION "1.0.2"
+#define REQUIRED_MAIN_BUILD "3AB632DEE82D59448599B2291F30994A"
 
 static int game_version_ok(void) {
     const char *id = rt_module_main.build_id;
     if (id && !_stricmp(id, REQUIRED_MAIN_BUILD)) return 1;
     static const char text[] =
-        "This OpenSmash was built from another version of the game, and OpenSmash needs version "
-        REQUIRED_VERSION ". Put the game's " REQUIRED_VERSION " update (an .nsp file) in your game folder, next to the "
-        "game, and run OpenSmash.exe again: it sets this folder up again, keeping your save and settings.";
+        "This build was made from another version of the game: PMD: Rescue Team DX Recomp needs version "
+        REQUIRED_VERSION ". Build it again from the game with its " REQUIRED_VERSION " update.";
     fprintf(stderr, "[boot] the game's main module is %s, not %s's (%s)\n%s\n", id ? id : "unknown",
             REQUIRED_VERSION, REQUIRED_MAIN_BUILD, text);
 #ifdef _WIN32
-    MessageBoxA(NULL, text, "OpenSmash", MB_OK | MB_ICONERROR);
+    MessageBoxA(NULL, text, "PMD: Rescue Team DX Recomp", MB_OK | MB_ICONERROR);
 #endif
     return 0;
 }

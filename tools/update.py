@@ -238,7 +238,12 @@ class Builder:
         self.base_nca = regions[0][2] if regions else 0
         self.bf = nca_py.open_source(self.base_path, img.crypt)
         self.base_l6 = img.base                              # the base's RomFS image in its file
-        self.base_arc = img.base + data_arc_offset(img)      # data.arc in the base's file
+        # PMD port: only the merged-base path (tables) needs data.arc, a file of the original game's.
+        # A game without one still takes the exact path, over the release its update was made for.
+        try:
+            self.base_arc = img.base + data_arc_offset(img)  # data.arc in the base's file
+        except SystemExit:
+            self.base_arc = None
         self.l6 = patch.l6
         self.keydir = keydir
 

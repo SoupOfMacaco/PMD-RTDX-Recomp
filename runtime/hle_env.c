@@ -102,6 +102,15 @@ HLE(_ZN2nn2oe29BeginAutoSleepDisabledSectionEv) { (void)c; }
 HLE(_ZN2nn2oe31EnterExitRequestHandlingSectionEv) { (void)c; }
 HLE(_ZN2nn2oe31LeaveExitRequestHandlingSectionEv) { (void)c; }
 HLE(_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb) { (void)c; }
+/* PMD port: the rest of nn::oe that a Unity game's start calls. The console's own code for these
+ * goes to the applet services, which are not there; nothing here sleeps, resumes or changes mode. */
+HLE(_ZN2nn2oe28SetResumeNotificationEnabledEb) { (void)c; }
+HLE(_ZN2nn2oe44SetPerformanceModeChangedNotificationEnabledEb) { (void)c; }
+HLE(_ZN2nn2oe38SetUserInactivityDetectionTimeExtendedEb) { (void)c; }
+HLE(_ZN2nn2oe27SetPerformanceConfigurationEi) { (void)c; }
+HLE(_ZN2nn2oe18GetPerformanceModeEv) { c->x[0] = 1; }                /* Boost: docked, as GetOperationMode says */
+HLE(_ZN2nn2oe17EnableCrashReportEv) { (void)c; }
+HLE(_ZN2nn2oe18DisableCrashReportEv) { (void)c; }
 
 /* ---- nn::time -------------------------------------------------------------------- */
 static const u8 STEADY_SOURCE[16] = {0x53, 0x53, 0x42, 0x55, 0x2D, 0x6E, 0x61, 0x74, 0x69, 0x76, 0x65, 0x2D, 0x63, 0x6C, 0x6B, 0x01};
