@@ -1,4 +1,4 @@
-# PMD: Rescue Team DX — Recomp
+﻿# PMD: Rescue Team DX — Recomp
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
@@ -32,7 +32,7 @@ Con el juego en su versión 1.0.2 (motor Unity 2018.3 con IL2CPP):
 | Compilar y enlazar (326 archivos de C, 428 objetos) | Funciona: ejecutable de 197 MB |
 | Aplicar la actualización 1.0.2 sobre los datos de la versión 1.0.0 (`tools/update.py`) | Funciona: 134.506 de 134.506 bloques verificados |
 | Arrancar | Funciona: el juego inicia, monta sus datos y su partida guardada, suena y avanza, a unos 55 fotogramas por segundo, sin detenerse |
-| Imagen | Se dibujan la selección de idioma, la intro en 3D, la pantalla de título y el menú principal. Fallo conocido: el logo del título sale con los colores cambiados. El resto del juego está sin comprobar |
+| Imagen | Se dibujan la selección de idioma, la intro en 3D, la pantalla de título y el menú principal. Fallo conocido: un rectángulo negro de esquinas redondeadas aparece en la intro y sobre el título. El resto del juego está sin comprobar |
 
 ## Qué falta
 

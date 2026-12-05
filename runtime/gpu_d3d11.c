@@ -7073,6 +7073,18 @@ void d3d11_blit2d(const u32 *regs) {
     double du = regs[0x231] + regs[0x230] / 4294967296.0, dv = regs[0x233] + regs[0x232] / 4294967296.0;
     double sx = regs[0x235] + regs[0x234] / 4294967296.0, sy = (i32)regs[0x237] + regs[0x236] / 4294967296.0;
     u32 dx = regs[0x22C], dy = regs[0x22D], dw = regs[0x22E], dh = regs[0x22F];
+    /* PMD port: where the source rectangle's start is counted from. With the origin at a pixel's centre
+     * (0, what the code below was written for) destination pixel n reads start + (n + 0.5) steps; with
+     * the origin at its corner (1) it reads start + n steps - a 1:1 copy then gives a start of 0.5, and
+     * read the centre's way came out one texel along in both directions (a colour grading table shifted
+     * by a pixel: yellows turned green, the strongest colours black). */
+    if (regs[0x223] & 1) { sx -= 0.5 * du; sy -= 0.5 * dv; }
+    if (mem_srv) {
+        static u32 told;
+        if (told++ < 8)
+            fprintf(stderr, "[gfx] 2D copy from memory: source start %.4f,%.4f step %.4f,%.4f; destination %u,%u %ux%u; control %#x (origin %s, %s)\n",
+                    sx, sy, du, dv, dx, dy, dw, dh, regs[0x223], regs[0x223] & 1 ? "corner" : "centre", (regs[0x223] >> 4) & 1 ? "bilinear" : "point");
+    }
     /* (PMD port: a multisampled surface is kept at its size in pixels: the rectangles, in samples, into pixels) */
     if (src->msx || src->msy) {
         sx /= (double)(1u << src->msx); du /= (double)(1u << src->msx);
