@@ -32,7 +32,7 @@ Con el juego en su versión 1.0.2 (motor Unity 2018.3 con IL2CPP):
 | Compilar y enlazar (326 archivos de C, 428 objetos) | Funciona: ejecutable de 197 MB |
 | Aplicar la actualización 1.0.2 sobre los datos de la versión 1.0.0 (`tools/update.py`) | Funciona: 134.506 de 134.506 bloques verificados |
 | Arrancar | Funciona: el juego inicia, monta sus datos y su partida guardada, suena y avanza, a unos 55 fotogramas por segundo, sin detenerse |
-| Imagen | La primera pantalla (selección de idioma) se dibuja como en la consola: ilustración, velo de color, texto e interfaz. El resto del juego está sin comprobar |
+| Imagen | Se dibujan la selección de idioma, la intro en 3D, la pantalla de título y el menú principal. Fallo conocido: el logo del título sale con los colores cambiados. El resto del juego está sin comprobar |
 
 ## Qué falta
 
@@ -49,6 +49,10 @@ Con el juego en su versión 1.0.2 (motor Unity 2018.3 con IL2CPP):
 - `runtime/gpu_shader.c`: instrucciones de shader `SHFL` y `FSWZADD` (derivadas de pantalla). El programa de vértices suma el vértice base del dibujo al índice con el que lee sus atributos: Direct3D no lo incluye en `SV_VertexID`, y Unity dibuja cada lote de un búfer compartido con un vértice base distinto.
 - `runtime/gpu_d3d11.c`, `runtime/maxwell3d.h`: destinos de dibujo multimuestra (MSAA) a su tamaño en píxeles, y la copia 2D que los resuelve.
 - `runtime/ipc_vi.c`, `runtime/gpu_d3d11.c`: el recorte que el juego indica en `QueueBuffer` (dibuja 1280×720 dentro de búferes de 1920×1080) se aplica al presentar.
+- `runtime/gpu_d3d11.c`: copias 2D cuyo origen son píxeles en la memoria del juego (así rellena Unity las texturas que calcula en la CPU, como su tabla de corrección de color: sin ella, toda escena 3D salía negra). Un dibujo sobre un destino recién creado espera a que sus programas terminen de compilar, con un tope por fotograma (`SSBU_SHADER_WAIT`).
+- `runtime/gpu_shader.c`: instrucciones `ICMP` y `FCMP` (comparar y elegir).
+- `runtime/hle_offline.c`: el filtro de palabras de la consola (`nn::ngc::ProfanityFilter`) con la firma que usa este juego.
+- `tools/dev/shader_op_overlaps.py`: comprueba que ningún patrón de instrucción de shader pisa a otro. `SSBU_GFX_LOG_TARGET=<ancho>x<alto>` registra los dibujos sobre un destino de ese tamaño.
 - `tools/dev/draw_summary.py`: resumen de los dibujos de un fotograma; `SSBU_GFX_WINDOW_DRAWS=<n>` limita los dibujos sobre la ventana, para ver qué aporta cada uno.
 - `runtime/hle_fs.c`: quince funciones de `nn::fs` (lectura con opciones, renombrar, borrar y vaciar carpetas, confirmar varios montajes), a través del diario de guardado.
 - `runtime/ipc_vi.c`, `runtime/hle_env.c`: `SSBU_VI_SIZE` y `SSBU_HANDHELD`, para anunciar al juego otra pantalla (1280×720, modo portátil).

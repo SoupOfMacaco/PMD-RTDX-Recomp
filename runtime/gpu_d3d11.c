@@ -83,6 +83,7 @@ typedef struct Surface {
     float sx, sy;                         /* hw / width, hh / height */
     float wide;                           /* SSBU_ASPECT: how much wider than the game's shape (1: not widened) */
     u32 msx, msy;                         /* a multisampled target: its registers' size is width << msx by height << msy (samples) */
+    u64 first_frame;                      /* the frame (frame_no + 1) of the first draw into it; 0: nothing drawn yet */
     DXGI_FORMAT storage, view;            /* the texture's format, and how it is rendered to and sampled */
     ID3D11Texture2D *tex;
     ID3D11RenderTargetView *rtv;
@@ -3605,8 +3606,37 @@ static Shader *find_shader_ex(u64 g, int stage, u32 vs_outputs, const CbBinding 
  * compile. It is called after both of a draw's programs are enqueued (d3d11_draw), so their
  * making overlaps; the optional alpha-test variant is not waited for (the plain one draws
  * meanwhile). A program not in the cache is not waited for: that would be a full compile. */
-static void wait_cached_shader(Shader *s, int stage) {
+static u64 frame_no;          /* frames presented so far (Surface.first_frame) */
+static u64 frame_waited_ms;   /* what this frame's draws have waited for their programs (wait_cached_shader's budget) */
+static void wait_cached_shader(Shader *s, int stage, int fresh_target) {
     if (!s || s->state != 0) return;   /* (ready or failed: nothing to wait for) */
+    {   /* PMD port: a draw into a target in the first frame anything is drawn into it waits for its programs,
+         * a full compile included. No list of this game's programs is made ahead of its first frame, and a
+         * picture the game draws once only - the colour grading table Unity bakes at its start - was lost for
+         * good when its program was still compiling: the table stayed black, and so did every scene drawn
+         * through it. Targets drawn every frame keep compiling beside the game (waiting for every program made
+         * them compile one at a time: minutes with no frame at a first start).
+         * SSBU_SHADER_WAIT: 0 never waits, 1 (the default) as above, 2 always. */
+        static int mode = -1;
+        if (mode < 0) { const char *e = getenv("SSBU_SHADER_WAIT"); mode = e && *e >= '0' && *e <= '2' ? *e - '0' : 1; }
+        /* (mode 1: up to WAIT_BUDGET_MS a frame. The game's start draws once with each of its hundreds of
+         * programs - Unity warming them up - into targets that are all new then: left to wait, they compiled
+         * one after the other, two minutes without a frame. Past the budget they are skipped as before and
+         * compile beside the game, which is what that warm-up is for.) */
+        enum { WAIT_BUDGET_MS = 2500 };
+        if (mode == 2 || (mode == 1 && fresh_target && frame_waited_ms < WAIT_BUDGET_MS)) {
+            u64 t0 = GetTickCount64();
+            bump_shader(s);   /* (its draw waits: it goes ahead of what was queued before it) */
+            for (u64 until = t0 + 30000; s->state == 0 && GetTickCount64() < until;) Sleep(1);
+            if (s->state == 0) {
+                static int told;
+                if (told++ < 8) fprintf(stderr, "[gfx] %s %s was still compiling after 30 s: this draw is skipped\n", stage == SHADER_VERTEX ? "vs" : "ps", s->name);
+            }
+            frame_waited_ms += GetTickCount64() - t0;
+            wait_logged(GetTickCount64() - t0, stage, s->name);
+            return;
+        }
+    }
     if (!on_dxvk()) return;   /* (native Direct3D: its programs are made before the first frame, prewarm_gate) */
     if (!s->cached) {   /* not in the cache: a full compile; its first draws are skipped until it is ready */
         static char seen[64][32];
@@ -5097,6 +5127,7 @@ STATE_CACHE(blend_state, D3D11_BLEND_DESC, ID3D11BlendState, ID3D11Device_Create
 /* ---- draws ------------------------------------------------------------------------- */
 u64 gfx_stat_drawn, gfx_stat_skipped, gfx_skip_shader, gfx_skip_topology, gfx_skip_target;
 static int window_draws;   /* (SSBU_GFX_WINDOW_DRAWS: this frame's draws into a window-sized target so far) */
+
 /* SSBU_GFX_DEBUG bits: 1 all colour channels written, 2 no depth/stencil test, 4 no culling,
  * 8 no blending, 16 log every draw of one frame (after SSBU_GFX_LOG_AT seconds), 64 no alpha test,
  * 128 block-compressed textures left padded (no exact-size copies) */
@@ -5809,8 +5840,22 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
     Shader *pa_e = alpha_func != D3D11_COMPARISON_ALWAYS && ps_e && ps_e->state != 2 && (ps_e->info.color_mask & 1)
                  ? find_shader_ex(ps_g, SHADER_PIXEL, vs_e->info.outputs, cb[STAGE_FRAGMENT], NULL, 0, 1) : NULL;
     /* all of the draw's programs are queued now: wait for the two it needs together */
-    wait_cached_shader(vs_e, SHADER_VERTEX);
-    wait_cached_shader(ps_e, SHADER_PIXEL);
+    int fresh_target = 0;   /* (the draw's first target has had nothing drawn into it before this frame: wait_cached_shader) */
+    {
+        u32 sel0 = regs[M_CT_SELECT], ct0 = (sel0 >> 4) & 7;
+        u64 g = 0;
+        int depth = 0;
+        if ((sel0 & 15) && regs[M_CT(ct0) + 4]) g = gpu_va_to_guest((u64)regs[M_CT(ct0)] << 32 | regs[M_CT(ct0) + 1]);
+        if (!g && (regs[M_ZT_SELECT] & 1)) { g = gpu_va_to_guest((u64)regs[M_ZT_A] << 32 | regs[M_ZT_A + 1]); depth = 1; }
+        if (g) {
+            Surface *f = NULL;
+            for (u32 i = 0; i < nsurfaces; i++)
+                if (surfaces[i].tex && surfaces[i].guest == g && surfaces[i].depth == depth) f = &surfaces[i];
+            fresh_target = !f || !f->first_frame || f->first_frame == frame_no + 1;
+        }
+    }
+    wait_cached_shader(vs_e, SHADER_VERTEX, fresh_target);
+    wait_cached_shader(ps_e, SHADER_PIXEL, fresh_target);
     Shader *vs = vs_e && vs_e->state == 1 ? vs_e : NULL;
     Shader *ps = pa_e && pa_e->state == 1 ? pa_e : ps_e && ps_e->state == 1 ? ps_e : NULL;
     /* no fragment stage (depth only: shadow maps, depth pre-passes) draws with no pixel shader */
@@ -5855,6 +5900,18 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
         if (limit == -2) { const char *e = getenv("SSBU_GFX_WINDOW_DRAWS"); limit = e ? atoi(e) : -1; }
         if (limit >= 0 && rt_w == 1920 && rt_h == 1080 && window_draws++ >= limit) { leave(); return; }
     }
+    {   /* SSBU_GFX_LOG_TARGET=<width>x<height> (a test aid): the first draws into a target of that size turn the
+         * draw log on for the rest of their frame - for a picture the game draws once (a colour grading table) */
+        static int tw = -1, th, logs;
+        if (tw < 0) { const char *e = getenv("SSBU_GFX_LOG_TARGET"); tw = 0; if (e) sscanf(e, "%dx%d", &tw, &th); }
+        if (tw && (int)rt_w == tw && (int)rt_h == th && logs < 3 && !draw_logging) {
+            logs++;
+            draw_logging = 1;
+            fprintf(stderr, "[draw] -- a %dx%d target is drawn into (frame %llu): logging the rest of this frame\n", tw, th, (unsigned long long)frame_no);
+        }
+    }
+    for (u32 i = 0; i < 8; i++) if (rts[i] && !rts[i]->first_frame) rts[i]->first_frame = frame_no + 1;
+    if (zsf && !zsf->first_frame) zsf->first_frame = frame_no + 1;
     /* targets of different sizes: the bigger colour ones drawn through stand-ins (see mixed_targets) */
     Standin *standin[8] = {0};
     mixed_targets(rts, zsf, rtv, standin);
@@ -6935,6 +6992,56 @@ int d3d11_surface_pixels(u64 guest, u32 *width, u32 *height, u8 **pixels) {
     return 1;
 }
 
+/* PMD port: a 2D copy whose source is no render target but pixels the game wrote in memory - how Unity
+ * fills a texture it computed on the CPU, such as its colour grading table (1024x32: without it every
+ * scene drawn through the table came out black). The source surface's registers say where the pixels are
+ * and how they are laid out (pitch linear, or block linear with its block height); they are read into a
+ * texture made for this one copy. `out` stands for the source in d3d11_blit2d: its size, unscaled. */
+static int blit2d_memory_source(const u32 *regs, u64 guest, int srgb, Surface *out, ID3D11Texture2D **tex, ID3D11ShaderResourceView **srv) {
+    u32 w = regs[0x92], h = regs[0x93], fmt = regs[0x8C];
+    DXGI_FORMAT f;
+    switch (fmt) {   /* (the four-byte colour formats: the copy keeps the bytes, read as the destination writes them) */
+    case 0xD5: case 0xD6: f = srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM; break;
+    case 0xCF: case 0xD0: f = srgb ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_B8G8R8A8_UNORM; break;
+    default: {
+        static u32 told;
+        if (told++ < 4) fprintf(stderr, "[gfx] 2D copy from memory: source format %#x is not read yet (%ux%u): not copied\n", fmt, w, h);
+        return 0;
+    }
+    }
+    if (!guest || !w || !h || w > 8192 || h > 8192) return 0;
+    TextureDesc d;
+    memset(&d, 0, sizeof d);
+    d.width = w; d.height = h; d.depth = 1; d.levels = 1; d.type = TIC_2D;
+    d.bytes = 4; d.bw = d.bh = 1;
+    if (regs[0x8D] & 1) {   /* pitch linear */
+        d.header_version = 2;
+        d.pitch = regs[0x91];
+        if (d.pitch < w * 4) return 0;
+    } else {                /* block linear: GOBs stacked 2^n high */
+        d.header_version = 1;
+        d.block_height = (regs[0x8E] >> 4) & 0xF;
+    }
+    static u8 *pixels;
+    static size_t cap;
+    size_t need = (size_t)w * h * 4;
+    if (need > cap) { u8 *p = realloc(pixels, need); if (!p) return 0; pixels = p; cap = need; }
+    texture_read(&d, guest, 0, 0, pixels);
+    D3D11_TEXTURE2D_DESC td = {w, h, 1, 1, f, {1, 0}, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    D3D11_SUBRESOURCE_DATA sd = {pixels, w * 4, 0};
+    if (FAILED(ID3D11Device_CreateTexture2D(dev, &td, &sd, tex))) return 0;
+    if (FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)*tex, NULL, srv))) { ID3D11Texture2D_Release(*tex); *tex = NULL; return 0; }
+    memset(out, 0, sizeof *out);
+    out->width = out->hw = w; out->height = out->hh = h;
+    out->sx = out->sy = 1.0f;
+    {
+        static u32 told;
+        if (told++ < 6) fprintf(stderr, "[gfx] 2D copy from memory: %ux%u format %#x at %#llx (%s)\n", w, h, fmt, (unsigned long long)guest,
+                                regs[0x8D] & 1 ? "pitch linear" : "block linear");
+    }
+    return 1;
+}
+
 void d3d11_blit2d(const u32 *regs) {
     if (!enter()) return;
     if (draw_logging) save_sampled();
@@ -6955,7 +7062,14 @@ void d3d11_blit2d(const u32 *regs) {
         fprintf(stderr, "[draw] 2D blit %#llx (%ux%u fmt %#x, %s) -> %#llx (%ux%u fmt %#x): dst rect %u,%u %ux%u\n", src_g, regs[0x92],
                 regs[0x93], regs[0x8C], src ? "on the host" : "in memory", dst_g, regs[0x86], regs[0x87], regs[0x80], regs[0x22C],
                 regs[0x22D], regs[0x22E], regs[0x22F]);
-    if (!src || !dst) { leave(); return; }   /* sources only in guest memory: not yet */
+    if (!dst) { leave(); return; }
+    Surface mem;                         /* (a source in guest memory: read into a texture for this copy) */
+    ID3D11Texture2D *mem_tex = NULL;
+    ID3D11ShaderResourceView *mem_srv = NULL;
+    if (!src) {
+        if (!blit2d_memory_source(regs, src_g, is_srgb(dst->view), &mem, &mem_tex, &mem_srv)) { leave(); return; }
+        src = &mem;
+    }
     double du = regs[0x231] + regs[0x230] / 4294967296.0, dv = regs[0x233] + regs[0x232] / 4294967296.0;
     double sx = regs[0x235] + regs[0x234] / 4294967296.0, sy = (i32)regs[0x237] + regs[0x236] / 4294967296.0;
     u32 dx = regs[0x22C], dy = regs[0x22D], dw = regs[0x22E], dh = regs[0x22F];
@@ -7002,7 +7116,7 @@ void d3d11_blit2d(const u32 *regs) {
     ID3D11DeviceContext_IASetInputLayout(ctx, NULL);
     ID3D11DeviceContext_VSSetShader(ctx, blit_vs, NULL, 0);
     ID3D11DeviceContext_PSSetShader(ctx, blit2d_ps ? blit2d_ps : blit_ps, NULL, 0);
-    ID3D11ShaderResourceView *in = surface_srv(src, is_srgb(dst->view));   /* read as the destination writes: bytes unchanged */
+    ID3D11ShaderResourceView *in = mem_srv ? mem_srv : surface_srv(src, is_srgb(dst->view));   /* read as the destination writes: bytes unchanged */
     ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &in);
     ID3D11SamplerState *smp = (regs[0x223] >> 4) & 1 ? linear_sampler : point_sampler;
     ID3D11DeviceContext_PSSetSamplers(ctx, 0, 1, &smp);
@@ -7012,6 +7126,9 @@ void d3d11_blit2d(const u32 *regs) {
     ID3D11DeviceContext_OMSetDepthStencilState(ctx, NULL, 0);
     ID3D11DeviceContext_Draw(ctx, 3, 0);
     ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, none);
+    if (mem_srv) ID3D11ShaderResourceView_Release(mem_srv);
+    if (mem_tex) ID3D11Texture2D_Release(mem_tex);
+    if (dst && !dst->first_frame) dst->first_frame = frame_no + 1;   /* (something is in it now) */
     leave();
 }
 
@@ -7249,6 +7366,8 @@ void d3d11_present(u64 guest, u32 width, u32 height) {
     ID3D11DeviceContext_OMSetDepthStencilState(ctx, NULL, 0);
     ID3D11ShaderResourceView *none = NULL;
     window_draws = 0;
+    frame_no++;
+    frame_waited_ms = 0;
     if (src) {   /* the game's picture at its own size (render scale included): pixel for pixel */
         /* PMD port: only the part of the buffer its QueueBuffer named (ipc_vi.c's present_crop), when it
          * is a part: the picture is that rectangle, and the whole surface is drawn past its edges */

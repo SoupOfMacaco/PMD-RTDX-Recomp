@@ -146,6 +146,25 @@ HLE(_ZN2nn2ec33InitializeForShopServiceAccessorsEPvm) NOTHING
 HLE(_ZN2nn3ngc15ProfanityFilter10InitializeEPvm) OK
 HLE(_ZN2nn3ngc15ProfanityFilter24MaskProfanityWordsInTextEPiPtj) { if (c->x[1]) st32(c->x[1], 0); c->x[0] = 0; }
 HLE(_ZN2nn3ngc15ProfanityFilterD1Ev) NOTHING
+/* PMD port: the filter as a later SDK names it (char16_t, a third Initialize argument). The console's
+ * own reads its word lists from system data, which is not there: here it knows no words, so a name
+ * the player types is never refused and never masked. */
+HLE(_ZN2nn3ngc15ProfanityFilterC1Ev) NOTHING
+HLE(_ZN2nn3ngc15ProfanityFilterC1EPvm) NOTHING
+HLE(_ZN2nn3ngc15ProfanityFilter10InitializeEPvmb) OK
+HLE(_ZN2nn3ngc15ProfanityFilter11SetMaskModeENS1_8MaskModeE) NOTHING
+HLE(_ZN2nn3ngc15ProfanityFilter15SkipAtSignCheckENS1_8SkipModeE) NOTHING
+HLE(_ZN2nn3ngc15ProfanityFilter17GetContentVersionEv) { c->x[0] = 0; }
+HLE(_ZN2nn3ngc15ProfanityFilter19CheckProfanityWordsEPjjPPKDsm) {   /* (this, flags out, patterns, words, count): none is one */
+    for (u64 i = 0; c->x[1] && i < c->x[4] && i < 4096; i++) st32(c->x[1] + 4 * i, 0);
+    c->x[0] = 0;
+}
+HLE(_ZN2nn3ngc15ProfanityFilter24MaskProfanityWordsInTextEPiPDsj) { if (c->x[1]) st32(c->x[1], 0); c->x[0] = 0; }
+HLE(_ZN2nn3ngc12CountNumbersEPKc) {   /* how many digits a text has */
+    u32 n = 0;
+    for (const char *s = c->x[0] ? P(char, c->x[0]) : ""; *s; s++) n += *s >= '0' && *s <= '9';
+    c->x[0] = n;
+}
 
 /* ---- SSL: initialised, never used (no servers; sockets are in hle_net.c) ------------- */
 HLE(nnsslInitialize) OK

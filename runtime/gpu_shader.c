@@ -93,6 +93,8 @@
     X(TLDS, "1101-01---------") X(TXQ, "1101111101001---") \
     X(VOTE, "0101000011011---") X(VOTE_vtg, "0101000011100---") \
     X(SHFL, "1110111100010---") X(FSWZADD, "0101000011111---") \
+    X(ICMP_reg, "010110110100----") X(ICMP_rc, "010100110100----") X(ICMP_cr, "010010110100----") X(ICMP_imm, "0011011-0100----") \
+    X(FCMP_reg, "010110111010----") X(FCMP_rc, "010100111010----") X(FCMP_cr, "010010111010----") X(FCMP_imm, "0011011-1010----") \
     X(XMAD_reg, "0101101100------") X(XMAD_rc, "010100010-------") X(XMAD_cr, "0100111---------") X(XMAD_imm, "0011011-00------")
 
 enum {
@@ -1460,6 +1462,17 @@ static void emit_insn(Ctx *c, const Insn *in) {
      * subtracts the two by the pixel's place in the quad: swizzle 0x99 is the difference across x,
      * 0xA5 across y. Here SHFL passes the value on and FSWZADD takes the host's own derivative of it,
      * which is the same difference. (Unity's shaders use them for text, edges and blurs.) */
+    /* PMD port: compare and select. The third operand is compared with zero; where the comparison holds
+     * the result is register A, else the second operand. (b_u gives the second operand of every form,
+     * c_u the third: a register, or the constant buffer's word in the rc form.) */
+    case OP_ICMP_reg: case OP_ICMP_rc: case OP_ICMP_cr: case OP_ICMP_imm:
+        set_u(c, d, tmp("(%s ? %s : %s)", icompare(BITS(w, 49, 3), BITS(w, 48, 1), c_u(c, w, form), "0u"), R(c, ra), b_u(c, w, form)));
+        break;
+    case OP_FCMP_reg: case OP_FCMP_rc: case OP_FCMP_cr: case OP_FCMP_imm: {
+        const char *other = form == FORM_IMM ? tmp("0x%08xu", fimm20(w)) : b_u(c, w, form);   /* (the immediate: a float's upper bits) */
+        set_u(c, d, tmp("(%s ? %s : %s)", fcompare(BITS(w, 48, 4), tmp("asfloat(%s)", c_u(c, w, form)), "0.0f"), R(c, ra), other));
+        break;
+    }
     case OP_SHFL: set_u(c, d, R(c, ra)); break;
     case OP_FSWZADD: {
         u32 swizzle = BITS(w, 28, 8);
