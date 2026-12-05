@@ -149,8 +149,20 @@ HLE(_ZN2nn3ngc15ProfanityFilterD1Ev) NOTHING
 /* PMD port: the filter as a later SDK names it (char16_t, a third Initialize argument). The console's
  * own reads its word lists from system data, which is not there: here it knows no words, so a name
  * the player types is never refused and never masked. */
-HLE(_ZN2nn3ngc15ProfanityFilterC1Ev) NOTHING
-HLE(_ZN2nn3ngc15ProfanityFilterC1EPvm) NOTHING
+/* The object is a C++ one with virtual functions: the game makes it with new, uses it, and destroys it through
+ * its table (the deleting destructor). The constructors here give it the SDK's own table, whose destructors
+ * are the ones below - left without one, that call went to whatever the new memory held and the game stopped
+ * when a nickname was confirmed. (The 0x30 bytes of an object are not given back: one per name checked.) */
+static void ngc_filter_made(Cpu *c) {
+    u64 table = rt_symbol("_ZTVN2nn3ngc15ProfanityFilterE");
+    if (table && c->x[0]) st64(c->x[0], table + 16);
+}
+HLE(_ZN2nn3ngc15ProfanityFilterC1Ev) { ngc_filter_made(c); }
+HLE(_ZN2nn3ngc15ProfanityFilterC1EPvm) { ngc_filter_made(c); }
+HLE(_ZN2nn3ngc15ProfanityFilterC2Ev) { ngc_filter_made(c); }
+HLE(_ZN2nn3ngc15ProfanityFilterC2EPvm) { ngc_filter_made(c); }
+HLE(_ZN2nn3ngc15ProfanityFilterD0Ev) NOTHING
+HLE(_ZN2nn3ngc15ProfanityFilterD2Ev) NOTHING
 HLE(_ZN2nn3ngc15ProfanityFilter10InitializeEPvmb) OK
 HLE(_ZN2nn3ngc15ProfanityFilter11SetMaskModeENS1_8MaskModeE) NOTHING
 HLE(_ZN2nn3ngc15ProfanityFilter15SkipAtSignCheckENS1_8SkipModeE) NOTHING

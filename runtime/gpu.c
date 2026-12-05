@@ -214,7 +214,13 @@ static int readback_wanted(u64 g) {
     if (off < 0) { const char *v = getenv("SSBU_NO_PICTURE_READBACK"); off = v && atoi(v) != 0; }
     if (off) return 0;
     for (u32 i = 0; i < 8; i++) if (blit_dst[i] == g) return 1;
-    return 0;
+    /* PMD port: any picture the host has at the copy's source, not only the 2D engine's. Unity's ReadPixels is a
+     * copy out of a render target (the screen behind the "is this you?" question, read, blurred on the CPU and
+     * uploaded again): left in the host alone, the game read whatever its memory held and showed noise.
+     * SSBU_PICTURE_READBACK=blit: the 2D engine's only, as before. */
+    static int all = -1;
+    if (all < 0) { const char *v = getenv("SSBU_PICTURE_READBACK"); all = !(v && !strcmp(v, "blit")); }
+    return all;
 }
 #endif
 
@@ -269,6 +275,14 @@ static void dma_launch(Engine *e, u32 arg) {
     if (gfx_draw_logging())
         fprintf(stderr, "[draw] copy engine: %#llx -> %#llx, %u x %u, launch %#x, pitch %u -> %u\n", src_va, dst_va, line, lines, arg,
                 e->regs[0x104], e->regs[0x105]);
+    if ((u64)line * lines >= 100000 && guest(dst_va) >= 0x60c0000000ull && guest(dst_va) < 0x60cf000000ull && getenv("SSBU_LOG_COPIES")) {   /* debug: the picture-sized copies (a read-back, an upload) */
+        static u32 told;
+        if (told++ < 600)
+            fprintf(stderr, "[gpu] copy engine: %#llx (guest %#llx, %s, pitch %u, surface %ux%u block %#x) -> %#llx (guest %#llx, %s, pitch %u, surface %ux%u block %#x), "
+                            "%u x %u, launch %#x\n", src_va, guest(src_va), (arg >> 7) & 1 ? "pitch" : "block linear", e->regs[0x104], e->regs[0x1CB], e->regs[0x1CC],
+                    e->regs[0x1CA], dst_va, guest(dst_va), (arg >> 8) & 1 ? "pitch" : "block linear", e->regs[0x105], e->regs[0x1C4], e->regs[0x1C5], e->regs[0x1C3],
+                    line, lines, arg);
+    }
     if (arg & 3) {
         DmaSurface src, dst;
         dma_surface(e, &src, src_va, (arg >> 7) & 1, e->regs[0x104], 0x1CA);

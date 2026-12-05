@@ -322,6 +322,7 @@ static float scaled_size(u32 w, u32 h, u32 *hw, u32 *hh) {   /* (returns the wid
     return wide;
 }
 
+static u32 gfx_debug(void);
 /* The host texture standing for the render target at `guest`, created on first use. */
 static Surface *surface(u64 guest, u32 width, u32 height, u32 format, int depth) {
     if (!guest || !width || !height || width > 16384 || height > 16384) return NULL;
@@ -340,6 +341,7 @@ static Surface *surface(u64 guest, u32 width, u32 height, u32 format, int depth)
                 s->used = ++tick;
                 return s;
             }
+            if (gfx_debug() & 16) fprintf(stderr, "[gfx] surface at %#llx: was %ux%u fmt %#x%s, now %ux%u fmt %#x%s\n", (unsigned long long)guest, s->width, s->height, s->format, s->depth ? " depth" : "", width, height, format, depth ? " depth" : "");
             release_surface(s);   /* the memory now holds a different surface */
             if (!free_slot) free_slot = s;
         }
@@ -371,6 +373,7 @@ static Surface *surface(u64 guest, u32 width, u32 height, u32 format, int depth)
     s->sx = (float)hw / (float)width; s->sy = (float)hh / (float)height;
     s->wide = wide;
     s->used = ++tick;
+    if (gfx_debug() & 16) fprintf(stderr, "[gfx] surface new at %#llx: %ux%u fmt %#x%s\n", (unsigned long long)guest, width, height, format, depth ? " depth" : "");
     return s;
 }
 
@@ -5853,6 +5856,10 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
     else if (!(begin & (1u << 27))) instance_counter = 0;
 
     D3D11_PRIMITIVE_TOPOLOGY topo = topology(begin & 0xFFFF);
+    /* PMD port: quads (Unity's full-screen passes on this console: the resolve of the scene behind a question, a
+     * blur). Direct3D has none: a draw from arrays is made with a fixed index buffer, two triangles a quad. */
+    int quads = (begin & 0xFFFF) == 7;
+    if (quads) topo = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     u64 region = (u64)regs[M_PROGRAM_REGION] << 32 | regs[M_PROGRAM_REGION + 1];
     u64 vs_g = gpu_va_to_guest(region + regs[M_PIPELINE(1) + 1]);
     u64 ps_g = regs[M_PIPELINE(5)] & 1 ? gpu_va_to_guest(region + regs[M_PIPELINE(5) + 1]) : 0;
@@ -5890,6 +5897,19 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
     wait_cached_shader(ps_e, SHADER_PIXEL, fresh_target);
     Shader *vs = vs_e && vs_e->state == 1 ? vs_e : NULL;
     Shader *ps = pa_e && pa_e->state == 1 ? pa_e : ps_e && ps_e->state == 1 ? ps_e : NULL;
+    {   /* (SSBU_GFX_LOG_PS, see below: what a draw with that program asks for, whether or not it is made) */
+        static const char *want;
+        static int checked_, told_;
+        if (!checked_++) want = getenv("SSBU_GFX_LOG_PS");
+        if (want && ps_e && strstr(ps_e->name, want) && told_++ < 6) {
+            u32 s0 = regs[M_CT_SELECT], c0 = (s0 >> 4) & 7;
+            fprintf(stderr, "[draw] %s asked for (frame %llu): vs %s state %d, ps state %d (%s), topology %d (begin %#x); ct select %#x, target %#llx %ux%u fmt %#x; depth %d\n",
+                    ps_e->name, (unsigned long long)frame_no, vs_e ? vs_e->name : "(none)", vs_e ? (int)vs_e->state : -1, (int)ps_e->state,
+                    ps_e->info.unsupported[0] ? ps_e->info.unsupported : "translated", (int)topo, begin, s0,
+                    (unsigned long long)gpu_va_to_guest((u64)regs[M_CT(c0)] << 32 | regs[M_CT(c0) + 1]), regs[M_CT(c0) + 2], regs[M_CT(c0) + 3],
+                    regs[M_CT(c0) + 4], regs[M_ZT_SELECT] & 1);
+        }
+    }
     /* no fragment stage (depth only: shadow maps, depth pre-passes) draws with no pixel shader */
     if (!vs || (ps_g && !ps) || topo == D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED) {
         gfx_stat_skipped++;
@@ -6081,6 +6101,17 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
         ID3D11DeviceContext_OMSetBlendState(ctx, bs, blend_const, 0xFFFFFFFF);
         cur.bs = bs;
         memcpy(cur.blend_factor, blend_const, sizeof blend_const);
+    }
+    {   /* SSBU_GFX_LOG_PS=<part of a pixel program's name> (a test aid): its first draws turn the draw log on for
+         * the rest of their frame - a pass made once, at a moment no time names */
+        static const char *want;
+        static int checked_, logs_;
+        if (!checked_++) want = getenv("SSBU_GFX_LOG_PS");
+        if (want && ps && strstr(ps->name, want) && logs_ < 4 && !draw_logging) {
+            logs_++;
+            draw_logging = 1;
+            fprintf(stderr, "[draw] -- %s draws (frame %llu): logging the rest of this frame\n", ps->name, (unsigned long long)frame_no);
+        }
     }
     if (draw_logging)
         fprintf(stderr, "[draw] programs: region %#llx vs +%#x ps +%#x\n", region, regs[M_PIPELINE(1) + 1], regs[M_PIPELINE(5) + 1]);
@@ -6392,7 +6423,28 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
         }
         u64 pipe_t0 = rt_clock_ns();
         gpu_times_before();
-        if (indexed) ID3D11DeviceContext_DrawIndexed(ctx, regs[M_DRAW_INDEX_COUNT], index_first, (INT)regs[M_GLOBAL_BASE_VERTEX]);
+        if (quads && !indexed) {
+            enum { QUADS_MAX = 10922 };   /* (6 indices a quad, 16-bit) */
+            static ID3D11Buffer *quad_ib;
+            if (!quad_ib) {
+                static u16 ix[QUADS_MAX * 6];
+                for (u32 q = 0; q < QUADS_MAX; q++) {
+                    u16 *p = ix + q * 6, v = (u16)(q * 4);
+                    p[0] = v; p[1] = (u16)(v + 1); p[2] = (u16)(v + 2); p[3] = v; p[4] = (u16)(v + 2); p[5] = (u16)(v + 3);
+                }
+                D3D11_BUFFER_DESC ib = {sizeof ix, D3D11_USAGE_IMMUTABLE, D3D11_BIND_INDEX_BUFFER, 0, 0, 0};
+                D3D11_SUBRESOURCE_DATA sd = {ix, 0, 0};
+                ID3D11Device_CreateBuffer(dev, &ib, &sd, &quad_ib);
+            }
+            u32 nq = regs[M_VERTEX_ARRAY_COUNT] / 4;
+            if (nq > QUADS_MAX) nq = QUADS_MAX;
+            if (quad_ib && nq) {
+                ID3D11DeviceContext_IASetIndexBuffer(ctx, quad_ib, DXGI_FORMAT_R16_UINT, 0);
+                cur.ib = quad_ib;
+                cur.ib_format = DXGI_FORMAT_R16_UINT;
+                ID3D11DeviceContext_DrawIndexed(ctx, nq * 6, 0, (INT)regs[M_VERTEX_ARRAY_START]);
+            }
+        } else if (indexed) ID3D11DeviceContext_DrawIndexed(ctx, regs[M_DRAW_INDEX_COUNT], index_first, (INT)regs[M_GLOBAL_BASE_VERTEX]);
         else ID3D11DeviceContext_Draw(ctx, regs[M_VERTEX_ARRAY_COUNT], regs[M_VERTEX_ARRAY_START]);
         double pipe_ms = (double)(rt_clock_ns() - pipe_t0) / 1e6;
         gpu_times_after(vs->name, ps ? ps->name : "-", rt_w, rt_h);
@@ -7101,6 +7153,18 @@ void d3d11_blit2d(const u32 *regs) {
         fprintf(stderr, "[draw] 2D blit %#llx (%ux%u fmt %#x, %s) -> %#llx (%ux%u fmt %#x): dst rect %u,%u %ux%u\n", src_g, regs[0x92],
                 regs[0x93], regs[0x8C], src ? "on the host" : "in memory", dst_g, regs[0x86], regs[0x87], regs[0x80], regs[0x22C],
                 regs[0x22D], regs[0x22E], regs[0x22F]);
+    if (gfx_debug() & 16) {   /* (each pair of addresses once: which copies there are, outside a logged frame) */
+        static struct { u64 s, d; } seen[256];
+        static u32 nseen;
+        u32 k = 0;
+        while (k < nseen && (seen[k].s != src_g || seen[k].d != dst_g)) k++;
+        if (k == nseen && nseen < 256) {
+            seen[nseen].s = src_g; seen[nseen++].d = dst_g;
+            fprintf(stderr, "[gfx] 2D copy (first of its pair, frame %llu): %#llx %ux%u fmt %#x %s -> %#llx %ux%u fmt %#x, dst rect %u,%u %ux%u\n",
+                    (unsigned long long)frame_no, src_g, regs[0x92], regs[0x93], regs[0x8C], src ? "on the host" : "in memory", dst_g, regs[0x86], regs[0x87],
+                    regs[0x80], regs[0x22C], regs[0x22D], regs[0x22E], regs[0x22F]);
+        }
+    }
     if (!dst) { leave(); return; }
     Surface mem;                         /* (a source in guest memory: read into a texture for this copy) */
     ID3D11Texture2D *mem_tex = NULL;
