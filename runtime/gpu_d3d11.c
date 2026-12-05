@@ -3252,14 +3252,16 @@ static void enqueue_shader(Shader *s) {
 static void bump_shader(Shader *s) {
     if (!s || !s->queued) return;
     AcquireSRWLockExclusive(&jobs_lock);
-    Shader *prev = NULL, *at = job_queue[0].head;
-    while (at && at != s) { prev = at; at = at->next_job; }
-    if (at) {   /* (still queued: its thread may have taken it by now) */
-        if (prev) prev->next_job = at->next_job; else job_queue[0].head = at->next_job;
-        if (job_queue[0].tail == at) job_queue[0].tail = prev;
-        if (!(at->next_job = job_queue[0].head)) job_queue[0].tail = at;
-        job_queue[0].head = at;
+    for (int q = 0; q < 2; q++) {   /* (PMD port: the full compiles' queue too: a draw may wait for one) */
+        Shader *prev = NULL, *at = job_queue[q].head;
+        while (at && at != s) { prev = at; at = at->next_job; }
+        if (!at) continue;   /* (not in this queue; in neither: its thread has taken it by now) */
+        if (prev) prev->next_job = at->next_job; else job_queue[q].head = at->next_job;
+        if (job_queue[q].tail == at) job_queue[q].tail = prev;
+        if (!(at->next_job = job_queue[q].head)) job_queue[q].tail = at;
+        job_queue[q].head = at;
         WakeConditionVariable(&jobs_cv);
+        break;
     }
     ReleaseSRWLockExclusive(&jobs_lock);
 }
@@ -3553,6 +3555,32 @@ static Shader *find_shader_ex(u64 g, int stage, u32 vs_outputs, const CbBinding 
         FILE *f = fopen(path, "w");
         if (f) { fputs(s->hlsl, f); fclose(f); }
     }
+    /* SSBU_HLSL_OVERRIDE=<folder>: debug. A program whose <name>.hlsl is in the folder (a file SSBU_DUMP_HLSL
+     * wrote, edited: an intermediate value sent to the output, a texture left out) is compiled from that
+     * file instead. Its cache file is its own, by the file's text. Not for programs with tables. */
+    static const char *override_dir;
+    static int override_checked;
+    if (!override_checked++) override_dir = getenv("SSBU_HLSL_OVERRIDE");
+    if (override_dir && !s->info.ntables) {
+        char path[1024];
+        snprintf(path, sizeof path, "%s/%s.hlsl", override_dir, s->name);
+        FILE *f = fopen(path, "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            long n = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            char *text = malloc((size_t)n + 1);
+            n = (long)fread(text, 1, (size_t)n, f);
+            text[n] = 0;
+            fclose(f);
+            u64 th = 1469598103934665603ull;
+            for (long i = 0; i < n; i++) th = (th ^ (u8)text[i]) * 1099511628211ull;
+            free(s->hlsl);
+            s->hlsl = text;
+            s->table_hash ^= th | 1;
+            fprintf(stderr, "[gfx] %s: compiled from %s\n", s->name, path);
+        }
+    }
     void *made = prewarm_take(s);
     if (made) {   /* the prewarm made it: ready now */
         char used[1200];
@@ -3616,15 +3644,19 @@ static void wait_cached_shader(Shader *s, int stage, int fresh_target) {
          * good when its program was still compiling: the table stayed black, and so did every scene drawn
          * through it. Targets drawn every frame keep compiling beside the game (waiting for every program made
          * them compile one at a time: minutes with no frame at a first start).
-         * SSBU_SHADER_WAIT: 0 never waits, 1 (the default) as above, 2 always. */
+         * Then every draw was made to wait, inside the same budget a frame: a character whose outline program was
+         * ready and whose colour program was not was a black figure for the seconds the compile took (the start of
+         * the intro, at a first run); a frame late is better than a frame wrong.
+         * SSBU_SHADER_WAIT: 0 never waits, 1 (the default) every draw up to the budget a frame, 2 always, 3 only
+         * draws into a new target. */
         static int mode = -1;
-        if (mode < 0) { const char *e = getenv("SSBU_SHADER_WAIT"); mode = e && *e >= '0' && *e <= '2' ? *e - '0' : 1; }
+        if (mode < 0) { const char *e = getenv("SSBU_SHADER_WAIT"); mode = e && *e >= '0' && *e <= '3' ? *e - '0' : 1; }
         /* (mode 1: up to WAIT_BUDGET_MS a frame. The game's start draws once with each of its hundreds of
          * programs - Unity warming them up - into targets that are all new then: left to wait, they compiled
          * one after the other, two minutes without a frame. Past the budget they are skipped as before and
          * compile beside the game, which is what that warm-up is for.) */
         enum { WAIT_BUDGET_MS = 2500 };
-        if (mode == 2 || (mode == 1 && fresh_target && frame_waited_ms < WAIT_BUDGET_MS)) {
+        if (mode == 2 || (mode == 1 && frame_waited_ms < WAIT_BUDGET_MS) || (mode == 3 && fresh_target && frame_waited_ms < WAIT_BUDGET_MS)) {
             u64 t0 = GetTickCount64();
             bump_shader(s);   /* (its draw waits: it goes ahead of what was queued before it) */
             for (u64 until = t0 + 30000; s->state == 0 && GetTickCount64() < until;) Sleep(1);
@@ -5515,7 +5547,7 @@ static void bind_resources(const u32 *regs, const CbBinding cb[STAGES][18], int 
             fprintf(stderr, "[draw]   %s cb%u: va %#llx size %#x guest %#llx: %g %g %g %g | %g %g %g %g\n",
                     stage == SHADER_VERTEX ? "vs" : "ps", b, cb[mstage][b].address, cb[mstage][b].size,
                     gpu_va_to_guest(cb[mstage][b].address), f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
-            const char *more = getenv("SSBU_GFX_LOG_CB");   /* this bank in full (first 64 words) */
+            const char *more = getenv("SSBU_GFX_LOG_CB");   /* this bank in full (first 160 words) */
             if (more && (!strcmp(more, "all") || strtoul(more, NULL, 0) == b)) {   /* ("all": every bank) */
                 u32 before[64];
                 read_gpu(cb[mstage][b].address - 0x100, 0x100, before);
@@ -5523,7 +5555,7 @@ static void bind_resources(const u32 *regs, const CbBinding cb[STAGES][18], int 
                     fprintf(stderr, "[draw]     -%03x: %08x %08x %08x %08x %08x %08x %08x %08x\n", 0x100 - i * 4, before[i], before[i + 1],
                             before[i + 2], before[i + 3], before[i + 4], before[i + 5], before[i + 6], before[i + 7]);
                 const u32 *u = (const u32 *)data;
-                for (u32 i = 0; i < 64 && i * 4 < size; i += 8)
+                for (u32 i = 0; i < 160 && i * 4 < size; i += 8)
                     fprintf(stderr, "[draw]     +%03x: %08x %08x %08x %08x %08x %08x %08x %08x\n", i * 4, u[i], u[i + 1], u[i + 2], u[i + 3],
                             u[i + 4], u[i + 5], u[i + 6], u[i + 7]);
             }
@@ -5606,10 +5638,10 @@ static void bind_resources(const u32 *regs, const CbBinding cb[STAGES][18], int 
             int ok = tic_decode(tic, &d);
             int rt = 0;
             for (u32 i = 0; i < nsurfaces && !rt; i++) rt = surfaces[i].tex && surfaces[i].guest == gpu_va_to_guest(d.address);
-            fprintf(stderr, "[draw]   %s tex%u: cb%u+%#x handle %#x -> tic %u tsc %u: fmt %#x %ux%u type %u layout %u va %#llx swz %#x srgb %u "
+            fprintf(stderr, "[draw]   %s tex%u: cb%u+%#x handle %#x -> tic %u tsc %u: fmt %#x %ux%u type %u layout %u va %#llx guest %#llx swz %#x srgb %u "
                             "wrap %u/%u filter %#x %s%s%s\n",
                     stage == SHADER_VERTEX ? "vs" : "ps", k, tex_cb, s->info.tex[k].handle_offset, handle, tic_index, tsc_index,
-                    d.format, d.width, d.height, d.type, d.header_version, d.address, (tic[0] >> 19) & 0xFFF, d.srgb, tsc[0] & 7,
+                    d.format, d.width, d.height, d.type, d.header_version, d.address, (unsigned long long)gpu_va_to_guest(d.address), (tic[0] >> 19) & 0xFFF, d.srgb, tsc[0] & 7,
                     (tsc[0] >> 3) & 7, tsc[1] & 0xFF, ok ? "" : "(format unknown) ", tex[k] ? "bound" : "NOT BOUND", rt ? " (render target)" : "");
         }
     }
@@ -6419,10 +6451,17 @@ static void save_surface_bmp(Surface *s, ID3D11PixelShader *ps, const char *path
 }
 
 static void capture_surfaces(const char *dir, int frame) {
-    capture_textures(dir, frame);
+    /* SSBU_CAPTURE_SURFACES=<w>x<h>: only the surfaces of that size (and no textures); SSBU_CAPTURE_SURFACES_FROM=<s>:
+     * none before that many seconds (a frame's surfaces are hundreds of MB: only where they are wanted) */
+    const char *from = getenv("SSBU_CAPTURE_SURFACES_FROM");
+    if (from && rt_now_ns() < (u64)(atof(from) * 1e9)) return;
+    u32 only_w = 0, only_h = 0;
+    sscanf(getenv("SSBU_CAPTURE_SURFACES"), "%ux%u", &only_w, &only_h);
+    if (!only_h) capture_textures(dir, frame);
     for (u32 i = 0; i < nsurfaces; i++) {
         Surface *s = &surfaces[i];
         if (!s->tex || s->depth || !s->srv) continue;
+        if (only_h && (s->width != only_w || s->height != only_h)) continue;
         char path[1024];
         snprintf(path, sizeof path, "%s/surf_%03d_%llx_fmt%x.bmp", dir, frame, s->guest, s->format);
         save_surface_bmp(s, blit_ps, path);
@@ -7036,7 +7075,7 @@ static int blit2d_memory_source(const u32 *regs, u64 guest, int srgb, Surface *o
     out->sx = out->sy = 1.0f;
     {
         static u32 told;
-        if (told++ < 6) fprintf(stderr, "[gfx] 2D copy from memory: %ux%u format %#x at %#llx (%s)\n", w, h, fmt, (unsigned long long)guest,
+        if (told++ < (gfx_debug() & 16 ? 400u : 6u)) fprintf(stderr, "[gfx] 2D copy from memory: %ux%u format %#x at %#llx (%s)\n", w, h, fmt, (unsigned long long)guest,
                                 regs[0x8D] & 1 ? "pitch linear" : "block linear");
     }
     return 1;
@@ -7081,7 +7120,7 @@ void d3d11_blit2d(const u32 *regs) {
     if (regs[0x223] & 1) { sx -= 0.5 * du; sy -= 0.5 * dv; }
     if (mem_srv) {
         static u32 told;
-        if (told++ < 8)
+        if (told++ < (gfx_debug() & 16 ? 400u : 8u))
             fprintf(stderr, "[gfx] 2D copy from memory: source start %.4f,%.4f step %.4f,%.4f; destination %u,%u %ux%u; control %#x (origin %s, %s)\n",
                     sx, sy, du, dv, dx, dy, dw, dh, regs[0x223], regs[0x223] & 1 ? "corner" : "centre", (regs[0x223] >> 4) & 1 ? "bilinear" : "point");
     }
@@ -7380,6 +7419,31 @@ void d3d11_present(u64 guest, u32 width, u32 height) {
     window_draws = 0;
     frame_no++;
     frame_waited_ms = 0;
+    {   /* PMD port: programs still compiling when a frame ends are finished before the next one is drawn, on
+         * every compiler thread at once. The game asks for its programs before it needs them (Unity's warm-up at
+         * its start: hundreds in a frame) and the console compiles them there and then; left to compile beside
+         * the game they were not ready when their scene came - figures drawn as their black outline alone at the
+         * start of the intro. A first run stops here for a minute or two (the title says how many are left);
+         * afterwards they come from the cache. SSBU_SHADER_WAIT=0 or 3: not done. */
+        const char *e = getenv("SSBU_SHADER_WAIT");
+        if (!(e && (*e == '0' || *e == '3')) && compiles_pending > 0) {
+            u64 t0 = GetTickCount64(), shown = 0;
+            LONG first = compiles_pending;
+            while (compiles_pending > 0 && GetTickCount64() - t0 < 600000) {
+                if (first >= 8 && GetTickCount64() - shown > 250) {
+                    WCHAR title[160];
+                    _snwprintf(title, 159, L"PMD: Rescue Team DX (native) - compiling shaders, %ld left (first time only)", (long)compiles_pending);
+                    title[159] = 0;
+                    SetWindowTextW(window, title);
+                    shown = GetTickCount64();
+                }
+                Sleep(2);
+            }
+            if (shown) SetWindowTextW(window, L"PMD: Rescue Team DX (native)");
+            if (GetTickCount64() - t0 > 1000)
+                fprintf(stderr, "[gfx] waited %.1f s for %ld programs to compile\n", (GetTickCount64() - t0) / 1000.0, (long)first);
+        }
+    }
     if (src) {   /* the game's picture at its own size (render scale included): pixel for pixel */
         /* PMD port: only the part of the buffer its QueueBuffer named (ipc_vi.c's present_crop), when it
          * is a part: the picture is that rectangle, and the whole surface is drawn past its edges */

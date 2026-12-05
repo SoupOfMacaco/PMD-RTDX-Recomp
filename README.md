@@ -32,7 +32,7 @@ Con el juego en su versión 1.0.2 (motor Unity 2018.3 con IL2CPP):
 | Compilar y enlazar (326 archivos de C, 428 objetos) | Funciona: ejecutable de 197 MB |
 | Aplicar la actualización 1.0.2 sobre los datos de la versión 1.0.0 (`tools/update.py`) | Funciona: 134.506 de 134.506 bloques verificados |
 | Arrancar | Funciona: el juego inicia, monta sus datos y su partida guardada, suena y avanza, a unos 55 fotogramas por segundo, sin detenerse |
-| Imagen | Se dibujan la selección de idioma, la intro en 3D, la pantalla de título y el menú principal. Fallo conocido: un rectángulo negro de esquinas redondeadas aparece en la intro y sobre el título. El resto del juego está sin comprobar |
+| Imagen | Se dibujan la selección de idioma, la intro en 3D, la pantalla de título y el menú principal. El resto del juego está sin comprobar. La primera vez que se abre, compila los programas de sombreado del juego antes de la primera pantalla (alrededor de un minuto; el título de la ventana dice cuántos faltan) |
 
 ## Qué falta
 
@@ -51,6 +51,9 @@ Con el juego en su versión 1.0.2 (motor Unity 2018.3 con IL2CPP):
 - `runtime/ipc_vi.c`, `runtime/gpu_d3d11.c`: el recorte que el juego indica en `QueueBuffer` (dibuja 1280×720 dentro de búferes de 1920×1080) se aplica al presentar.
 - `runtime/gpu_d3d11.c`: copias 2D cuyo origen son píxeles en la memoria del juego (así rellena Unity las texturas que calcula en la CPU, como su tabla de corrección de color: sin ella, toda escena 3D salía negra). Un dibujo sobre un destino recién creado espera a que sus programas terminen de compilar, con un tope por fotograma (`SSBU_SHADER_WAIT`).
 - `runtime/gpu_shader.c`: instrucciones `ICMP` y `FCMP` (comparar y elegir).
+- `runtime/gpu_shader.c`: las constantes de media precisión (16 bits) de una instrucción se convierten al traducir. El compilador de HLSL evalúa `f16tof32` de una constante como 0, así que toda instrucción de media precisión con un valor inmediato (`HADD2`, `HMUL2`, `HFMA2`, `HSETP2`) operaba con ceros: la carta de la intro y del título salía negra.
+- `runtime/gpu_d3d11.c`: los programas que siguen compilándose al acabar un fotograma se terminan antes del siguiente, en todos los hilos a la vez, y un dibujo espera a los suyos (con un tope por fotograma). Unity pide sus programas al arrancar, antes de necesitarlos; compilándose al lado del juego no estaban listos al llegar su escena, y las figuras salían como su contorno negro. `SSBU_SHADER_WAIT` elige la política.
+- `runtime/gpu_d3d11.c`: ayudas de depuración: `SSBU_HLSL_OVERRIDE=<carpeta>` compila un programa desde un `.hlsl` editado (para sacar valores intermedios por pantalla), `SSBU_CAPTURE_SURFACES=<ancho>x<alto>` y `SSBU_CAPTURE_SURFACES_FROM=<segundos>` limitan el volcado de superficies.
 - `runtime/hle_offline.c`: el filtro de palabras de la consola (`nn::ngc::ProfanityFilter`) con la firma que usa este juego.
 - `tools/dev/shader_op_overlaps.py`: comprueba que ningún patrón de instrucción de shader pisa a otro. `SSBU_GFX_LOG_TARGET=<ancho>x<alto>` registra los dibujos sobre un destino de ese tamaño.
 - `tools/dev/draw_summary.py`: resumen de los dibujos de un fotograma; `SSBU_GFX_WINDOW_DRAWS=<n>` limita los dibujos sobre la ventana, para ver qué aporta cada uno.

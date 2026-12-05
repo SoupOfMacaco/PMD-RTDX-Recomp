@@ -787,15 +787,38 @@ static void goto_pc(Ctx *c, u32 target) { line(c, "npc_ = 0x%xu; break;", target
  * are undefined. */
 static u32 shift(Ctx *c, u32 n) { return c->msl || c->texel_bufs ? n & 31 : n; }   /* (MSL, SPIR-V: undefined from 32 on) */
 
-static const char *half(const char *x, u32 swizzle, int hi) {   /* one half of a packed pair, as float */
+/* A half-precision number's value, as the float with the same value (its bits). */
+static u32 half_bits_to_float_bits(u32 h) {
+    u32 sign = (h & 0x8000u) << 16, e = (h >> 10) & 31, m = h & 0x3FF;
+    if (e == 31) return sign | 0x7F800000u | m << 13;   /* infinity, NaN */
+    if (e == 0) {
+        if (!m) return sign;
+        int k = 0;   /* (a denormal: normalised) */
+        while (!(m & 0x400)) { m <<= 1; k++; }
+        return sign | (u32)(113 - k) << 23 | (m & 0x3FF) << 13;
+    }
+    return sign | (e + 112) << 23 | m << 13;
+}
+
+/* One half of a packed pair, as float. An immediate pair is converted here: the HLSL compiler folds f16tof32 of a
+ * constant to 0 (f16tof32(0x3c00u), 1.0, measured: 0), so every half-precision instruction with an immediate -
+ * HADD2_imm's "1 - x", HSETP2_imm's "x >= 0.5", HFMA2_imm's "2x - y" - worked with zeros. (PMD: the letter of the
+ * intro and the title drawn black; its overlay blend lost both of its "+ 1".) A register's low half is masked, so
+ * that nothing above it reaches a conversion the compiler may fold after propagating a constant. */
+static const char *half(const char *x, u32 swizzle, int hi) {
+    if (x[0] == '0' && x[1] == 'x') {
+        u32 v = (u32)strtoul(x, NULL, 16);
+        if (swizzle == 1) return tmp("asfloat(0x%08xu)", v);
+        u32 h = swizzle == 0 ? (hi ? v >> 16 : v & 0xFFFF) : swizzle == 2 ? v & 0xFFFF : v >> 16;
+        return tmp("asfloat(0x%08xu)", half_bits_to_float_bits(h));
+    }
     switch (swizzle) {
-    case 0: return tmp(hi ? "f16tof32(%s >> 16)" : "f16tof32(%s)", x);   /* H1_H0 */
+    case 0: return tmp(hi ? "f16tof32(%s >> 16)" : "f16tof32(%s & 0xFFFFu)", x);   /* H1_H0 */
     case 1: return tmp("asfloat(%s)", x);                                  /* F32 */
-    case 2: return tmp("f16tof32(%s)", x);                                 /* H0_H0 */
+    case 2: return tmp("f16tof32(%s & 0xFFFFu)", x);                       /* H0_H0 */
     }
     return tmp("f16tof32(%s >> 16)", x);                                   /* H1_H1 */
 }
-
 static void merge_halves(Ctx *c, u32 d, const char *lo, const char *hi, u32 merge) {
     if (d == RZ) return;
     switch (merge) {
@@ -1035,7 +1058,7 @@ static void emit_insn(Ctx *c, const Insn *in) {
     case OP_F2F_reg: case OP_F2F_cbuf: case OP_F2F_imm: {
         u32 dst = BITS(w, 8, 2), src = BITS(w, 10, 2), rop = BITS(w, 39, 4) & 0xB;
         const char *x = src == 1 ? half(b_u(c, w, form), 0, BITS(w, 41, 1)) : b_f(c, w, form);
-        if (src == 1) x = tmp(BITS(w, 41, 1) ? "f16tof32(%s >> 16)" : "f16tof32(%s)", b_u(c, w, form));
+        if (src == 1) x = tmp(BITS(w, 41, 1) ? "f16tof32(%s >> 16)" : "f16tof32(%s & 0xFFFFu)", b_u(c, w, form));
         x = absneg(x, BITS(w, 49, 1), BITS(w, 45, 1));
         if (src == dst) {
             switch (rop) {
@@ -1052,7 +1075,7 @@ static void emit_insn(Ctx *c, const Insn *in) {
     }
     case OP_F2I_reg: case OP_F2I_cbuf: case OP_F2I_imm: {
         u32 dst = BITS(w, 8, 2), src = BITS(w, 10, 2), is_signed = BITS(w, 12, 1), rnd = BITS(w, 39, 2);
-        const char *x = src == 1 ? tmp(BITS(w, 41, 1) ? "f16tof32(%s >> 16)" : "f16tof32(%s)", b_u(c, w, form)) : b_f(c, w, form);
+        const char *x = src == 1 ? tmp(BITS(w, 41, 1) ? "f16tof32(%s >> 16)" : "f16tof32(%s & 0xFFFFu)", b_u(c, w, form)) : b_f(c, w, form);
         x = absneg(x, BITS(w, 45, 1), BITS(w, 49, 1));
         static const char *const rf[4] = {"round", "floor", "ceil", "trunc"};
         x = tmp("%s(%s)", rnd == 0 && c->msl ? "rint" : rf[rnd], x);
