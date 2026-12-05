@@ -82,6 +82,7 @@ typedef struct Surface {
     u32 hw, hh;                           /* the host texture's size (the game's, scaled) */
     float sx, sy;                         /* hw / width, hh / height */
     float wide;                           /* SSBU_ASPECT: how much wider than the game's shape (1: not widened) */
+    u32 msx, msy;                         /* a multisampled target: its registers' size is width << msx by height << msy (samples) */
     DXGI_FORMAT storage, view;            /* the texture's format, and how it is rendered to and sampled */
     ID3D11Texture2D *tex;
     ID3D11RenderTargetView *rtv;
@@ -369,6 +370,37 @@ static Surface *surface(u64 guest, u32 width, u32 height, u32 format, int depth)
     s->sx = (float)hw / (float)width; s->sy = (float)hh / (float)height;
     s->wide = wide;
     s->used = ++tick;
+    return s;
+}
+
+/* PMD port: multisampled render targets. The hardware keeps a pixel's samples side by side, so the
+ * registers of a 1280x720 target with two samples a pixel say 2560x720, while viewports and scissors
+ * stay in pixels. Here such a target is one sample a pixel, at its size in pixels: maxwell_msaa gives
+ * the shifts from the 3D engine's samples mode, and a surface keeps them (msx, msy) for the 2D
+ * engine's copy that resolves it, whose source rectangle is in samples. */
+static void maxwell_msaa(const u32 *regs, u32 *msx, u32 *msy) {
+    static u32 said;
+    u32 mode = regs[M_ANTI_ALIAS_SAMPLES_MODE] & 0xF;
+    switch (mode) {
+    /* (the modes as the open driver names them, by their sample count: MS2 1, MS4 2, MS8 3, MS8_ALT 4,
+     * MS2_ALT 5, then the coverage-sample ones, MS4_CS4 8, MS4_CS12 9, MS8_CS8 10, MS8_CS24 11) */
+    case 1: case 5: *msx = 1; *msy = 0; break;                     /* two samples: 2x1 */
+    case 2: case 8: case 9: *msx = 1; *msy = 1; break;             /* four: 2x2 */
+    case 3: case 4: case 10: case 11: *msx = 2; *msy = 1; break;   /* eight: 4x2 */
+    default: *msx = 0; *msy = 0; break;
+    }
+    if (mode && !(said >> mode & 1)) {
+        said |= 1u << mode;
+        fprintf(stderr, "[gfx] multisampled render targets (mode %u): drawn at their size in pixels, one sample each\n", mode);
+    }
+}
+/* The render target the 3D engine's registers name, at its size in pixels. */
+static Surface *target_surface(const u32 *regs, u64 guest, u32 width, u32 height, u32 format, int depth) {
+    u32 msx, msy;
+    maxwell_msaa(regs, &msx, &msy);
+    if ((width >> msx) == 0 || (height >> msy) == 0) msx = msy = 0;
+    Surface *s = surface(guest, width >> msx, height >> msy, format, depth);
+    if (s) { s->msx = msx; s->msy = msy; }
     return s;
 }
 
@@ -971,7 +1003,7 @@ void d3d11_clear(const u32 *regs, u32 arg) {
                 f32_of(regs[0x360]), f32_of(regs[0x361]), f32_of(regs[0x362]), f32_of(regs[0x363]), f32_of(regs[0x364]), regs[0x368] & 0xFF);
     if (arg & 0x3C && rt < 8) {   /* any of R, G, B, A */
         u64 va = (u64)RT(rt, 0) << 32 | RT(rt, 1);
-        Surface *s = surface(gpu_va_to_guest(va), RT(rt, 2), RT(rt, 3), RT(rt, 4), 0);
+        Surface *s = target_surface(regs, gpu_va_to_guest(va), RT(rt, 2), RT(rt, 3), RT(rt, 4), 0);
         if (s) {
             float color[4] = {f32_of(regs[0x360]), f32_of(regs[0x361]), f32_of(regs[0x362]), f32_of(regs[0x363])};
             if (((arg >> 2) & 0xF) == 0xF) ID3D11DeviceContext_ClearRenderTargetView(ctx, s->rtv, color);
@@ -980,7 +1012,7 @@ void d3d11_clear(const u32 *regs, u32 arg) {
     }
     if (arg & 3) {   /* depth, stencil */
         u64 va = (u64)regs[0x3F8] << 32 | regs[0x3F9];
-        Surface *s = surface(gpu_va_to_guest(va), regs[0x48A], regs[0x48B], regs[0x3FA], 1);
+        Surface *s = target_surface(regs, gpu_va_to_guest(va), regs[0x48A], regs[0x48B], regs[0x3FA], 1);
         if (s) ID3D11DeviceContext_ClearDepthStencilView(ctx, s->dsv, (arg & 1 ? D3D11_CLEAR_DEPTH : 0) | (arg & 2 ? D3D11_CLEAR_STENCIL : 0),
                                                          f32_of(regs[0x364]), (UINT8)regs[0x368]);
     }
@@ -5064,6 +5096,7 @@ STATE_CACHE(blend_state, D3D11_BLEND_DESC, ID3D11BlendState, ID3D11Device_Create
 
 /* ---- draws ------------------------------------------------------------------------- */
 u64 gfx_stat_drawn, gfx_stat_skipped, gfx_skip_shader, gfx_skip_topology, gfx_skip_target;
+static int window_draws;   /* (SSBU_GFX_WINDOW_DRAWS: this frame's draws into a window-sized target so far) */
 /* SSBU_GFX_DEBUG bits: 1 all colour channels written, 2 no depth/stencil test, 4 no culling,
  * 8 no blending, 16 log every draw of one frame (after SSBU_GFX_LOG_AT seconds), 64 no alpha test,
  * 128 block-compressed textures left padded (no exact-size copies) */
@@ -5799,7 +5832,7 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
         u32 ct = (sel >> (4 + 3 * i)) & 7;
         u64 va = (u64)regs[M_CT(ct)] << 32 | regs[M_CT(ct) + 1];
         if (!va || !regs[M_CT(ct) + 4]) continue;
-        Surface *sf = surface(gpu_va_to_guest(va), regs[M_CT(ct) + 2], regs[M_CT(ct) + 3], regs[M_CT(ct) + 4], 0);
+        Surface *sf = target_surface(regs, gpu_va_to_guest(va), regs[M_CT(ct) + 2], regs[M_CT(ct) + 3], regs[M_CT(ct) + 4], 0);
         if (sf) { rts[i] = sf; rtv[i] = sf->rtv; if (!rt_w) { rt_w = sf->width; rt_h = sf->height; rt_sx = sf->sx; rt_sy = sf->sy; rt_wide = sf->wide; } }
     }
     Surface *zsf = NULL;
@@ -5808,7 +5841,7 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
     int depth_read_only = !(regs[M_DEPTH_WRITE] & 1) && !(regs[M_STENCIL_TEST] & 1);
     if (regs[M_ZT_SELECT] & 1) {
         u64 va = (u64)regs[M_ZT_A] << 32 | regs[M_ZT_A + 1];
-        Surface *sf = surface(gpu_va_to_guest(va), regs[M_ZT_SIZE], regs[M_ZT_SIZE + 1], regs[M_ZT_A + 2], 1);
+        Surface *sf = target_surface(regs, gpu_va_to_guest(va), regs[M_ZT_SIZE], regs[M_ZT_SIZE + 1], regs[M_ZT_A + 2], 1);
         if (sf) {
             zsf = sf;
             dsv = depth_read_only && sf->sampled_bound && sf->dsv_ro ? sf->dsv_ro : sf->dsv;
@@ -5816,6 +5849,12 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
         }
     }
     if (!rt_w) { gfx_stat_skipped++; gfx_skip_target++; leave(); return; }
+    {   /* SSBU_GFX_WINDOW_DRAWS=<n> (a test aid): only the first n draws of a frame into a window-sized
+         * target are made, to see what each one adds to the picture */
+        static int limit = -2;
+        if (limit == -2) { const char *e = getenv("SSBU_GFX_WINDOW_DRAWS"); limit = e ? atoi(e) : -1; }
+        if (limit >= 0 && rt_w == 1920 && rt_h == 1080 && window_draws++ >= limit) { leave(); return; }
+    }
     /* targets of different sizes: the bigger colour ones drawn through stand-ins (see mixed_targets) */
     Standin *standin[8] = {0};
     mixed_targets(rts, zsf, rtv, standin);
@@ -6002,6 +6041,14 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
         if (stream_srv[j] && off + stream_skip[j] <= 0x3FFF) {   /* another attribute of the same stream */
             vsrv[n] = stream_srv[j];
             params.attr[n][0] = fmt + (stream_skip[j] << 7);
+            if (draw_logging && stream_data) {   /* (its bytes at the draw's base vertex: the stream read for its first attribute) */
+                u64 at = (u64)off + (u64)(st & 0xFFF) * (u64)(i32)regs[M_GLOBAL_BASE_VERTEX];
+                u32 w[4] = {0};
+                float f[4] = {0};
+                if (at + 16 <= size && at + 16 <= stream_cap) { memcpy(w, stream_data + at, 16); memcpy(f, stream_data + at, 16); }
+                fprintf(stderr, "[draw]   attr%u: fmt %#x (stream %u, offset %u, size %#x, type %u) at the base vertex: %08x %08x %08x %08x (as floats %g %g %g %g)\n",
+                        n, fmt, j, off, (fmt >> 21) & 0x3F, (fmt >> 27) & 7, w[0], w[1], w[2], w[3], f[0], f[1], f[2], f[3]);
+            }
             continue;
         }
         /* A stream inside data the GPU keeps (compute results) is read from there; one only
@@ -6039,7 +6086,7 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
         }
     }
     set_srvs(SHADER_VERTEX, 18, 32, vsrv);
-    params.base[0] = regs[M_GLOBAL_BASE_VERTEX];
+    params.base[0] = indexed ? regs[M_GLOBAL_BASE_VERTEX] : 0;   /* (an indexed draw's: the vertex program adds it, gpu_shader.c put_fetch) */
     params.base[1] = regs[M_GLOBAL_BASE_INSTANCE] + instance_counter;
 
     draw_reads_wide = 0;
@@ -6210,7 +6257,8 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
             if (draw_logging) {
                 u32 ix[6] = {0};
                 for (u32 i = 0; i < 6 && i < n; i++) ix[i] = isz == 4 ? ((u32 *)m.pData)[i] : ((u16 *)m.pData)[i];
-                fprintf(stderr, "[draw]   indices (%u-byte): %u %u %u %u %u %u\n", isz, ix[0], ix[1], ix[2], ix[3], ix[4], ix[5]);
+                fprintf(stderr, "[draw]   indices (%u-byte) at %#llx, base vertex %d, base instance %u: %u %u %u %u %u %u\n", isz,
+                        (unsigned long long)va, (int)regs[M_GLOBAL_BASE_VERTEX], regs[M_GLOBAL_BASE_INSTANCE], ix[0], ix[1], ix[2], ix[3], ix[4], ix[5]);
             }
             ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)index_buffer, 0);
         }
@@ -6897,7 +6945,12 @@ void d3d11_blit2d(const u32 *regs) {
     Surface *src = NULL;
     for (u32 i = 0; i < nsurfaces; i++)
         if (surfaces[i].tex && !surfaces[i].depth && surfaces[i].guest == src_g) src = &surfaces[i];
-    Surface *dst = surface(dst_g, regs[0x86], regs[0x87], regs[0x80], 0);
+    /* (a multisampled target as the destination: the 2D engine's registers give its size in samples) */
+    Surface *dst = NULL;
+    for (u32 i = 0; i < nsurfaces; i++)
+        if (surfaces[i].tex && !surfaces[i].depth && surfaces[i].guest == dst_g && (surfaces[i].msx || surfaces[i].msy)
+            && surfaces[i].width << surfaces[i].msx == regs[0x86] && surfaces[i].height << surfaces[i].msy == regs[0x87]) dst = &surfaces[i];
+    if (!dst) dst = surface(dst_g, regs[0x86], regs[0x87], regs[0x80], 0);
     if (draw_logging)
         fprintf(stderr, "[draw] 2D blit %#llx (%ux%u fmt %#x, %s) -> %#llx (%ux%u fmt %#x): dst rect %u,%u %ux%u\n", src_g, regs[0x92],
                 regs[0x93], regs[0x8C], src ? "on the host" : "in memory", dst_g, regs[0x86], regs[0x87], regs[0x80], regs[0x22C],
@@ -6906,6 +6959,15 @@ void d3d11_blit2d(const u32 *regs) {
     double du = regs[0x231] + regs[0x230] / 4294967296.0, dv = regs[0x233] + regs[0x232] / 4294967296.0;
     double sx = regs[0x235] + regs[0x234] / 4294967296.0, sy = (i32)regs[0x237] + regs[0x236] / 4294967296.0;
     u32 dx = regs[0x22C], dy = regs[0x22D], dw = regs[0x22E], dh = regs[0x22F];
+    /* (PMD port: a multisampled surface is kept at its size in pixels: the rectangles, in samples, into pixels) */
+    if (src->msx || src->msy) {
+        sx /= (double)(1u << src->msx); du /= (double)(1u << src->msx);
+        sy /= (double)(1u << src->msy); dv /= (double)(1u << src->msy);
+    }
+    if (dst->msx || dst->msy) {
+        dx >>= dst->msx; dw >>= dst->msx; du *= (double)(1u << dst->msx);
+        dy >>= dst->msy; dh >>= dst->msy; dv *= (double)(1u << dst->msy);
+    }
     if (!point_sampler) {
         D3D11_SAMPLER_DESC sd = {D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_CLAMP,
                                  D3D11_TEXTURE_ADDRESS_CLAMP, 0, 1, D3D11_COMPARISON_NEVER, {0}, 0, D3D11_FLOAT32_MAX};
@@ -7186,9 +7248,17 @@ void d3d11_present(u64 guest, u32 width, u32 height) {
     ID3D11DeviceContext_OMSetBlendState(ctx, NULL, NULL, 0xFFFFFFFF);
     ID3D11DeviceContext_OMSetDepthStencilState(ctx, NULL, 0);
     ID3D11ShaderResourceView *none = NULL;
+    window_draws = 0;
     if (src) {   /* the game's picture at its own size (render scale included): pixel for pixel */
-        if (src->hw != final_w || src->hh != final_h) make_final(src->hw, src->hh);
+        /* PMD port: only the part of the buffer its QueueBuffer named (ipc_vi.c's present_crop), when it
+         * is a part: the picture is that rectangle, and the whole surface is drawn past its edges */
+        extern u32 present_crop[4];
+        u32 cl = present_crop[0], ct = present_crop[1], cr = present_crop[2], cb = present_crop[3];
+        int cropped = cr > cl && cb > ct && cr <= src->width && cb <= src->height && (cr - cl < src->width || cb - ct < src->height);
+        u32 pw = cropped ? (u32)((float)(cr - cl) * src->sx + 0.5f) : src->hw, ph = cropped ? (u32)((float)(cb - ct) * src->sy + 0.5f) : src->hh;
+        if (pw != final_w || ph != final_h) make_final(pw, ph);
         D3D11_VIEWPORT vp = {0, 0, (float)final_w, (float)final_h, 0, 1};
+        if (cropped) vp = (D3D11_VIEWPORT){-(float)cl * src->sx, -(float)ct * src->sy, (float)src->hw, (float)src->hh, 0, 1};
         ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &final_rtv, NULL);
         ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
         /* the bytes as they are: the display shows them as sRGB, which an sRGB framebuffer's already are */

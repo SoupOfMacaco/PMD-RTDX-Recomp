@@ -675,7 +675,7 @@ static const char *vs_input(Ctx *c, u32 addr) {
         return tmp("va%u.%s", n, XYZW[(addr >> 2) & 3]);
     }
     if (addr == 0x2F8) return "(iid + params.base.y)";
-    if (addr == 0x2FC) return "vid";
+    if (addr == 0x2FC) return "(vid + params.base.x)";   /* (the vertex's number, the base vertex in it: as the hardware counts) */
     return "0u";
 }
 
@@ -2017,7 +2017,10 @@ static void put_fetch(Str *out, u32 n) {
     put(out, "uint4 fetch%u(uint vid, uint iid) {\n"
              "  uint4 a = params.attr[%u];\n"
              "  if ((a.x & 0x40u) != 0u || a.w == 0u) return uint4(0u, 0u, 0u, 0x3F800000u);\n"
-             "  uint index = a.z != 0u ? params.base.y + iid / a.z : vid;\n"
+             /* (PMD port: plus the draw's base vertex, params.base.x. The program pulls its vertices itself and
+              * Direct3D's SV_VertexID is the index alone, so an indexed draw's base vertex - how Unity draws each
+              * batch of one shared vertex buffer - reached nothing: every batch drew the buffer's first vertices) */
+             "  uint index = a.z != 0u ? params.base.y + iid / a.z : vid + params.base.x;\n"
              "  return decode_attr(vb%u, index * a.y + ((a.x >> 7) & 0x3FFFu), a.x);\n"
              "}\n", n, n, n);
 }
@@ -2050,7 +2053,7 @@ static void put_fetch_words(Str *out, u32 n) {
              "  if ((a.x & 0x40u) != 0u || a.w == 0u) return uint4(0u, 0u, 0u, 0x3F800000u);\n"
              /* (never a division by 0, even in the branch not taken: undefined in SPIR-V, NVIDIA's compiler took
               * the divisor for nonzero and the instanced branch always - every vertex read from index -1) */
-             "  uint index = a.z != 0u ? params.base.y + iid / max(a.z, 1u) : vid;\n"
+             "  uint index = a.z != 0u ? params.base.y + iid / max(a.z, 1u) : vid + params.base.x;\n"
              "  uint addr = index * a.y + ((a.x >> 7) & 0x3FFFu), i_ = addr >> 2u;\n"
              "  return decode_attr(uint4(vb%u[i_], vb%u[i_ + 1u], vb%u[i_ + 2u], vb%u[i_ + 3u]), vb%u[i_ + 4u], addr, a.x);\n"
              "}\n", n, n, n, n, n, n, n);

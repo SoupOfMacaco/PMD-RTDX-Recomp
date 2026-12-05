@@ -5447,7 +5447,7 @@ static void vk_draw_(const u32 *regs, const CbBinding cb[STAGES][18], int indexe
          * was drawn pale again at the fight's start - stale vertices; copied once a submission instead) */
         vb.vb[n] = stream_view[j] = upload(start, (u32)size);
     }
-    params.base[0] = regs[M_GLOBAL_BASE_VERTEX];
+    params.base[0] = indexed ? regs[M_GLOBAL_BASE_VERTEX] : 0;   /* (an indexed draw's: the vertex program adds it, gpu_shader.c put_fetch) */
     params.base[1] = regs[M_GLOBAL_BASE_INSTANCE] + instance_counter;
     PHASE(3);
     if (gpu_time_ms > 0) memset(draw_tex, 0, sizeof draw_tex);

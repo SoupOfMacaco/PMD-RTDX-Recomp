@@ -32,11 +32,11 @@ Con el juego en su versión 1.0.2 (motor Unity 2018.3 con IL2CPP):
 | Compilar y enlazar (326 archivos de C, 428 objetos) | Funciona: ejecutable de 197 MB |
 | Aplicar la actualización 1.0.2 sobre los datos de la versión 1.0.0 (`tools/update.py`) | Funciona: 134.506 de 134.506 bloques verificados |
 | Arrancar | Funciona: el juego inicia, monta sus datos y su partida guardada, suena y avanza, a unos 55 fotogramas por segundo, sin detenerse |
-| Imagen | **Incorrecta.** El juego envía sus órdenes de dibujo (574 shaders traducidos sin fallos, texturas bien decodificadas), pero la imagen final no es la del juego: la escena queda en una parte de la superficie, los elementos de la interfaz salen como rectángulos de color liso y la presentación no escala la imagen de 1280×720. Es el trabajo pendiente principal |
+| Imagen | La primera pantalla (selección de idioma) se dibuja como en la consola: ilustración, velo de color, texto e interfaz. El resto del juego está sin comprobar |
 
 ## Qué falta
 
-- **Gráficos:** es lo principal. El traductor de gráficos se escribió para otro juego; Unity usa caminos que aquel no ejercita. Lo visto hasta ahora: superficies con antialiasing MSAA (la consola las guarda con el doble de ancho), la escena dibujada en una parte de su superficie, la interfaz sin texturas y la presentación final sin escalar.
+- **Gráficos:** el traductor de gráficos se escribió para otro juego y Unity usa caminos que aquel no ejercita. Ya están resueltos los de la primera pantalla (superficies multimuestra, recorte de la imagen presentada, vértice base de los dibujos indexados); queda comprobar el resto del juego, pantalla por pantalla.
 - **Runtime:** siguen sin sustituir de forma nativa muchas funciones del sistema que el juego importa (decodificación de vídeo, teclado en pantalla, tienda). Se irán añadiendo cuando el juego las llame.
 - **Instrucciones sin traducir:** quedan 6 en `main`, ninguna alcanzada todavía.
 
@@ -46,7 +46,10 @@ Con el juego en su versión 1.0.2 (motor Unity 2018.3 con IL2CPP):
 - `tools/hooks.txt`: vaciado; sus entradas eran direcciones del juego original, que se conservan en `tools/hooks.ssbu.txt`.
 - `tools/game_config.py`, `tools/regcache.py`: opción `GC_ROOTS`. Un juego con recolector de basura (IL2CPP) busca referencias en la pila y los registros del juego; con ella, cada función sincroniza todos los registros antes de cada llamada, para que ninguna referencia viva solo en una variable local del código recompilado.
 - `tools/lift_simd.py`, `runtime/recomp.h`: instrucciones vectoriales `addhn`/`subhn` (y sus formas redondeadas), `sqadd`/`uqadd`/`sqsub`/`uqsub`, `sqxtn`/`uqxtn`/`sqxtun`, comprobadas con `tools/dev/difftest.py`.
-- `runtime/gpu_shader.c`: instrucciones de shader `SHFL` y `FSWZADD` (derivadas de pantalla).
+- `runtime/gpu_shader.c`: instrucciones de shader `SHFL` y `FSWZADD` (derivadas de pantalla). El programa de vértices suma el vértice base del dibujo al índice con el que lee sus atributos: Direct3D no lo incluye en `SV_VertexID`, y Unity dibuja cada lote de un búfer compartido con un vértice base distinto.
+- `runtime/gpu_d3d11.c`, `runtime/maxwell3d.h`: destinos de dibujo multimuestra (MSAA) a su tamaño en píxeles, y la copia 2D que los resuelve.
+- `runtime/ipc_vi.c`, `runtime/gpu_d3d11.c`: el recorte que el juego indica en `QueueBuffer` (dibuja 1280×720 dentro de búferes de 1920×1080) se aplica al presentar.
+- `tools/dev/draw_summary.py`: resumen de los dibujos de un fotograma; `SSBU_GFX_WINDOW_DRAWS=<n>` limita los dibujos sobre la ventana, para ver qué aporta cada uno.
 - `runtime/hle_fs.c`: quince funciones de `nn::fs` (lectura con opciones, renombrar, borrar y vaciar carpetas, confirmar varios montajes), a través del diario de guardado.
 - `runtime/ipc_vi.c`, `runtime/hle_env.c`: `SSBU_VI_SIZE` y `SSBU_HANDHELD`, para anunciar al juego otra pantalla (1280×720, modo portátil).
 - `tools/dev/il2cpp_names.py`, `tools/dev/status_threads.py`, `tools/dev/romfs_get.py`: nombres de métodos C# por dirección, pilas de hilos con nombres, y extracción de archivos de los datos del juego.

@@ -51,7 +51,13 @@ enum {   /* IGraphicBufferProducer transactions */
     ALLOCATE_BUFFERS = 13, SET_PREALLOCATED_BUFFER = 14, GET_BUFFER_HISTORY = 17
 };
 
-typedef struct Slot { int state, has_buffer; u8 buffer[0x400]; u32 buffer_size; u64 queued_at, gpu_mark; int keep; } Slot;
+typedef struct Slot { int state, has_buffer; u8 buffer[0x400]; u32 buffer_size; u64 queued_at, gpu_mark; int keep;
+                      u32 crop[4]; /* (QueueBuffer's crop: left, top, right, bottom, in the buffer's pixels) */ } Slot;
+/* PMD port: the part of the shown buffer the display shows, as its QueueBuffer said (present_crop: the
+ * back end reads it at the present). A game that draws smaller than its window's buffers - a fixed
+ * 1280x720 inside 1920x1080 ones, or a resolution that changes with the load - names that part here,
+ * and the display scales it to the screen. All zero: the whole buffer. */
+u32 present_crop[4];
 static struct {
     Slot slots[SLOTS];
     u32 buffer_event, vsync_event;
@@ -338,6 +344,7 @@ static int take_oldest_held(int hold) {
         shown_size = queue.slots[oldest].buffer_size;
         memcpy(shown, queue.slots[oldest].buffer, shown_size);
         shown_mark = queue.slots[oldest].gpu_mark;
+        memcpy(present_crop, queue.slots[oldest].crop, sizeof present_crop);
         shown_slot = oldest; shown_left = 0;
         for (int i = 0; i < SLOTS; i++) shown_left += queue.slots[i].state == QUEUED;   /* (SSBU_LAT_TRACE: still queued behind it) */
     }
@@ -929,6 +936,16 @@ static void transact(u32 code, In *in, Out *out, Cpu *c) {
     case QUEUE_BUFFER: {
         u32 slot = rd32(in);
         if (slot < SLOTS) {
+            {   /* QueueBufferInput, a flattened object: its size and its count of file descriptors, then the
+                 * timestamp (64 bits), auto timestamp, and the crop rectangle */
+                rd32(in); rd32(in); rd32(in); rd32(in); rd32(in);
+                for (int k = 0; k < 4; k++) queue.slots[slot].crop[k] = rd32(in);
+                static u32 said[4];
+                if (memcmp(said, queue.slots[slot].crop, sizeof said)) {
+                    memcpy(said, queue.slots[slot].crop, sizeof said);
+                    fprintf(stderr, "[display] the game shows %u,%u to %u,%u of its buffers (QueueBuffer's crop)\n", said[0], said[1], said[2], said[3]);
+                }
+            }
             queue.slots[slot].state = QUEUED;
             queue.slots[slot].queued_at = rt_now_ns();
             ll_queued();
