@@ -1,19 +1,19 @@
-name: Feature request
-description: Suggest something new or an improvement.
+name: Propuesta / Feature request
+description: Sugiere algo nuevo o una mejora. / Suggest something new or an improvement.
 labels: [enhancement]
 body:
   - type: textarea
     id: idea
     attributes:
-      label: What would you like?
-      description: Describe the feature and the problem it solves.
+      label: ¿Qué te gustaría?
+      description: Describe la función y el problema que resuelve.
     validations:
       required: true
   - type: textarea
     id: alternatives
     attributes:
-      label: Alternatives or examples
-      description: Other ways to do it, or other games and tools that do it well.
+      label: Alternativas o ejemplos
+      description: Otras formas de hacerlo, u otros proyectos que lo hagan bien.
   - type: markdown
     attributes:
-      value: Never post game files, keys or saves.
+      value: Nunca publiques archivos del juego, claves ni partidas guardadas.

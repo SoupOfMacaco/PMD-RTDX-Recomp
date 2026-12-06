@@ -1,8 +1,8 @@
-blank_issues_enabled: false
+blank_issues_enabled: true
 contact_links:
-  - name: Questions and finding players (Discord)
-    url: https://discord.gg/pkgyYGf3YB
-    about: Ask for help, find players and talk to the community.
-  - name: Security problem
-    url: https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate/blob/main/SECURITY.md
-    about: Report security problems privately, as SECURITY.md explains. Do not open a public issue.
+  - name: Problema de seguridad / Security problem
+    url: https://github.com/SoupOfMacaco/PMD-RTDX-Recomp/blob/main/SECURITY.md
+    about: Los problemas de seguridad se informan en privado, como explica SECURITY.md. No abras una issue pública.
+  - name: La plataforma original (OpenSmash-Ultimate)
+    url: https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate
+    about: Este port parte de su recompilador y su runtime. Lo relativo a su juego o a su instalador va allí, no aquí.

@@ -2,6 +2,14 @@
 
 [← README](README.md)
 
+## PMD: Rescue Team DX — Recomp (this repository)
+
+This repository is a modified copy of [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate), taken from its `main` branch at commit `7930bdc` and adapted to another game. The recompiler, the runtime and everything else described below are that project's work; the changes made here are listed in the [README](README.md) and in this repository's commit history. The changes are licensed, like the original, under the GNU General Public License, version 3 or (at your option) any later version (**GPL-3.0-or-later**; [`LICENSE`](LICENSE)).
+
+The GPL covers source code only: it gives no rights to *PMD: Rescue Team DX*, its files, or anything built from them, and this repository contains none of them. This project is not affiliated with OpenSmash-Ultimate or with the game's owners.
+
+Everything from here on is OpenSmash-Ultimate's notice, kept as it was.
+
 ## OpenSmash-Ultimate's own source
 
 OpenSmash-Ultimate is licensed under the GNU General Public License, version 3 or (at your option) any later version: **GPL-3.0-or-later**. [`LICENSE`](LICENSE) holds the license text. This covers both projects it brings together:

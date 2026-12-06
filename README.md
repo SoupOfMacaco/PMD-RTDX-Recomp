@@ -74,7 +74,8 @@ Con el juego en su versión 1.0.2 (motor Unity 2018.3 con IL2CPP):
 - `runtime/hle_env.c`: siete funciones de `nn::oe` que usa el arranque de un juego de Unity.
 - `runtime/kernel.c`: llamadas al sistema `SetThreadActivity` (0x32) y `GetThreadContext3` (0x33), con las que el recolector de basura de IL2CPP detiene los demás hilos y lee sus registros.
 - `runtime/gpu_window.c`, `tools/cc.py`, `media/pmd-rtdx-recomp.ico`, `tools/dev/make_icon.py`: título de la ventana e icono propios (dibujado por el script; sin arte del juego).
-- `README.md`: este archivo.
+- `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `NOTICE.md`, `.github/ISSUE_TEMPLATE/`: reescritos o ampliados para este port.
+- `.github/workflows/`: solo queda la comprobación de que no entran datos del juego. Los demás flujos eran de la plataforma original (sus pruebas, su lanzador, sus publicaciones) y aquí fallaban o publicaban sus binarios.
 
 ## Objetivos
 
