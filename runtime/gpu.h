@@ -39,6 +39,7 @@ u64 gpu_queue_done_count(void);                           /* submissions run so 
 i64 gpu_queue_done_qpc(u64 mark);                           /* QPC timestamp when submission `mark` finished (0 if not done / no thread) */
 void gpu_queue_wait(u64 mark);                            /* until that many have run */
 u64 gpu_queue_draws(u64 mark);                            /* (SSBU_SEQ) draw calls run once they had */
+void gpu_queue_frame_end(void);                           /* a frame was queued for display: the next one's work starts once this one's has run */
 void gpu_queue_drain(void);                               /* until everything queued has run */
 /* (rollback, hle_rb_state.c) The guest memory the GPU thread writes (semaphores, inline and copy-engine uploads,
  * constant buffer loads, the renderer's write-backs): pages, logged as runs, a run published once its writes are

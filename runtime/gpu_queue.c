@@ -207,8 +207,28 @@ int gpu_threaded(void) {
     return enabled;
 }
 
+/* PMD port: a frame's first submission waits until the frame before it has run. The game (Unity) writes each
+ * frame's constant and vertex data into memory it takes in turn, a few frames' worth, trusting the console
+ * not to let it get that far ahead of the GPU. Here nothing held it back: with the queue a frame or two
+ * behind, a frame was drawn with the next one's data - shadows cast from the wrong place for a frame, the
+ * background jumping. The frame is still built while the one before it draws; only its start waits.
+ * SSBU_GPU_FRAME_SYNC=0: as before. */
+static u64 frame_mark;
+static int frame_pending;
+void gpu_queue_frame_end(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("SSBU_GPU_FRAME_SYNC"); on = !(e && *e == '0'); }
+    if (!on || enabled != 1) return;
+    AcquireSRWLockExclusive(&lock);
+    frame_mark = queued;
+    frame_pending = 1;
+    ReleaseSRWLockExclusive(&lock);
+}
+
 void gpu_queue_submit(u32 channel, const u64 *entries, u32 count, u32 syncpoint, u32 fence) {
     AcquireSRWLockExclusive(&lock);
+    while (frame_pending && (i64)(frame_mark - done) > 0) SleepConditionVariableSRW(&progress, &lock, INFINITE, 0);
+    frame_pending = 0;
     while (queued - done >= JOBS) SleepConditionVariableSRW(&progress, &lock, INFINITE, 0);
     Job *j = &jobs[queued % JOBS];
     j->channel = channel;

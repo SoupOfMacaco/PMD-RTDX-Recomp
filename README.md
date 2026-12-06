@@ -32,7 +32,13 @@ Con el juego en su versión 1.0.2 (motor Unity 2018.3 con IL2CPP):
 | Compilar y enlazar (326 archivos de C, 428 objetos) | Funciona: ejecutable de 197 MB |
 | Aplicar la actualización 1.0.2 sobre los datos de la versión 1.0.0 (`tools/update.py`) | Funciona: 134.506 de 134.506 bloques verificados |
 | Arrancar | Funciona: el juego inicia, monta sus datos y su partida guardada, suena y avanza, a unos 55 fotogramas por segundo, sin detenerse |
-| Imagen | Se dibujan la selección de idioma, la intro en 3D, la pantalla de título, el menú principal, el test de personalidad, la elección de personaje y compañero, el teclado de apodos y la primera escena de la historia. El resto del juego (mazmorras incluidas) está sin comprobar. La primera vez que se abre, compila los programas de sombreado del juego antes de la primera pantalla (alrededor de un minuto; el título de la ventana dice cuántos faltan) |
+| Imagen | Se dibujan la selección de idioma, la intro en 3D, la pantalla de título, el menú principal, el test de personalidad, la elección de personaje y compañero, el teclado de apodos, la primera escena de la historia y la primera mazmorra (lenta: ver fallos conocidos). El resto del juego está sin comprobar. La primera vez que se abre, compila los programas de sombreado del juego antes de la primera pantalla (alrededor de un minuto; el título de la ventana dice cuántos faltan) |
+
+## Fallos conocidos
+
+- **Rendimiento en mazmorra:** unos 11 fotogramas por segundo en la primera mazmorra (unos 1.000 dibujos por fotograma, cerca de 90 µs cada uno). Sin investigar todavía.
+- **Parpadeo residual:** en la mazmorra, un fotograma de cada seis cambia ligeramente y vuelve (antes del arreglo de sincronía por fotograma era un 30 % de la imagen; ahora cerca de un 5 %).
+- **Primer arranque:** además de la compilación inicial, una pausa de unos 20 s por un único programa.
 
 ## Qué falta
 
@@ -55,6 +61,7 @@ Con el juego en su versión 1.0.2 (motor Unity 2018.3 con IL2CPP):
 - `runtime/gpu_d3d11.c`: los programas que siguen compilándose al acabar un fotograma se terminan antes del siguiente, en todos los hilos a la vez, y un dibujo espera a los suyos (con un tope por fotograma). Unity pide sus programas al arrancar, antes de necesitarlos; compilándose al lado del juego no estaban listos al llegar su escena, y las figuras salían como su contorno negro. `SSBU_SHADER_WAIT` elige la política.
 - `runtime/gpu_d3d11.c`: ayudas de depuración: `SSBU_HLSL_OVERRIDE=<carpeta>` compila un programa desde un `.hlsl` editado (para sacar valores intermedios por pantalla), `SSBU_CAPTURE_SURFACES=<ancho>x<alto>` y `SSBU_CAPTURE_SURFACES_FROM=<segundos>` limitan el volcado de superficies.
 - `runtime/gpu_d3d11.c`, `runtime/gpu_shader.c`: la primitiva «quads» (dos triángulos por cuadrilátero) y las instrucciones `TXQ` (tamaño de una textura), `TLDS` sobre una textura multimuestra y `LEA`. Con ellas el juego hace su propia copia de la escena para el fondo desenfocado de algunas pantallas; sin ellas mostraba ruido.
+- `runtime/gpu_queue.c`, `runtime/ipc_vi.c`: el primer envío de un fotograma espera a que el anterior haya terminado de dibujarse. Unity reutiliza por turnos la memoria de sus constantes y vértices; con la cola de GPU atrasada, un fotograma se dibujaba con los datos del siguiente (sombras y fondo que saltaban al mover la cámara). `SSBU_GPU_FRAME_SYNC=0` lo desactiva.
 - `runtime/hle_offline.c`: el objeto del filtro de palabras recibe la tabla virtual del SDK; el juego lo destruye a través de ella y se cerraba al confirmar un apodo.
 - `runtime/hle_offline.c`: el filtro de palabras de la consola (`nn::ngc::ProfanityFilter`) con la firma que usa este juego.
 - `tools/dev/shader_op_overlaps.py`: comprueba que ningún patrón de instrucción de shader pisa a otro. `SSBU_GFX_LOG_TARGET=<ancho>x<alto>` registra los dibujos sobre un destino de ese tamaño.

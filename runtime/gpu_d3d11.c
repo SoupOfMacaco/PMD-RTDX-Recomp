@@ -6640,7 +6640,9 @@ static void capture(ID3D11Texture2D *back, ID3D11Texture2D *window) {
         if (!dir || next_at >= nat || !test_fight_frame || test_fight_frame < at[next_at]) return;
         while (next_at < nat && at[next_at] <= test_fight_frame) next_at++;
     } else {
-        if (!dir || count >= most || rt_now_ns() - last < every) return;
+        static u64 from_ns = ~0ull;   /* SSBU_CAPTURE_AFTER=<seconds>: none before (a run of frames close together, late in a run) */
+        if (from_ns == ~0ull) { const char *e = getenv("SSBU_CAPTURE_AFTER"); from_ns = e ? (u64)(atof(e) * 1e9) : 0; }
+        if (!dir || count >= most || rt_now_ns() < from_ns || rt_now_ns() - last < every) return;
         if (!capture_fight_window()) return;
     }
     last = rt_now_ns();
