@@ -1,10 +1,10 @@
-﻿# PMD: Rescue Team DX — Recomp
+# PMD: Rescue Team DX — Recomp
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
 **Estado: experimental. Arranca y se puede empezar una partida, pero todavía no es jugable de verdad.** Este repositorio es un intento temprano de llevar *PMD: Rescue Team DX* a PC como programa nativo mediante recompilación estática, usando como base la plataforma de [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate).
 
-A 5 de diciembre de 2026: el juego arranca con sonido, pasa la selección de idioma, la intro, el título y el menú, deja crear una partida nueva (test de personalidad, elección de personaje y compañero, apodo), muestra la primera escena de la historia y entra en la primera mazmorra. Ahí va lento (unos 11 fotogramas por segundo) y queda un parpadeo; más allá está sin comprobar. Solo se ha probado en un equipo: Windows 11 con una NVIDIA RTX 3050 y Direct3D 11.
+A 5 de diciembre de 2026: el juego arranca con sonido, pasa la selección de idioma, la intro, el título y el menú, deja crear una partida nueva (test de personalidad, elección de personaje y compañero, apodo), muestra la primera escena de la historia y entra en la primera mazmorra. Ahí va lento (unos 11 fotogramas por segundo) y queda un parpadeo; más allá está sin comprobar. Solo se ha probado en un equipo (ver [Equipo de prueba](#equipo-de-prueba)).
 
 *English: an early, experimental attempt at a native PC port of PMD: Rescue Team DX by static recompilation, built on the OpenSmash-Ultimate platform. It boots, plays the intro, starts a new game and reaches the first dungeon, where it is slow (about 11 frames a second) and still flickers. Tested on one machine only.*
 
@@ -36,6 +36,22 @@ Con el juego en su versión 1.0.2 (motor Unity 2018.3 con IL2CPP):
 | Arrancar | Funciona: el juego inicia, monta sus datos y su partida guardada, suena y avanza sin detenerse; a unos 55 fotogramas por segundo en los menús y la intro, a unos 11 en la primera mazmorra |
 | Partida nueva | Funciona hasta la primera mazmorra: test de personalidad, elección de personaje y compañero, apodo (se acepta y se guarda), primera escena |
 | Imagen | Se dibujan la selección de idioma, la intro en 3D, la pantalla de título, el menú principal, el test de personalidad, la elección de personaje y compañero, el teclado de apodos, la primera escena de la historia y la primera mazmorra (lenta: ver fallos conocidos). El resto del juego está sin comprobar. La primera vez que se abre, compila los programas de sombreado del juego antes de la primera pantalla (alrededor de un minuto; el título de la ventana dice cuántos faltan) |
+
+## Equipo de prueba
+
+Todo lo que este README da por comprobado, y todas las cifras de rendimiento, salen de un único equipo, un portátil:
+
+| Componente | |
+| :--- | :--- |
+| Procesador | AMD Ryzen 7 7445HS (6 núcleos, 12 hilos) |
+| Memoria | 16 GB |
+| Gráfica usada | NVIDIA GeForce RTX 3050 Laptop GPU, 4 GB (controlador 32.0.16.2114), con Direct3D 11 |
+| Gráfica integrada | AMD Radeon 740M (no usada por el port) |
+| Disco | SSD NVMe |
+| Pantalla | 1920×1080 a 144 Hz; el juego se dibuja a su resolución original, 1280×720 |
+| Sistema | Windows 11 Pro de 64 bits (compilación 26300) |
+
+En otro equipo, otra gráfica u otro sistema no se ha probado nada: lo que funcione o falle ahí es información útil (ver [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## Fallos conocidos
 
