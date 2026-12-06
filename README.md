@@ -2,9 +2,11 @@
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
-**Estado: experimental. Todavía no arranca.** Este repositorio es un intento temprano de llevar *PMD: Rescue Team DX* a PC como programa nativo mediante recompilación estática, usando como base la plataforma de [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate).
+**Estado: experimental. Arranca y se puede empezar una partida, pero todavía no es jugable de verdad.** Este repositorio es un intento temprano de llevar *PMD: Rescue Team DX* a PC como programa nativo mediante recompilación estática, usando como base la plataforma de [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate).
 
-*English: an early, experimental attempt at a native PC port of PMD: Rescue Team DX by static recompilation, built on the OpenSmash-Ultimate platform. It does not boot yet.*
+A 5 de diciembre de 2026: el juego arranca con sonido, pasa la selección de idioma, la intro, el título y el menú, deja crear una partida nueva (test de personalidad, elección de personaje y compañero, apodo), muestra la primera escena de la historia y entra en la primera mazmorra. Ahí va lento (unos 11 fotogramas por segundo) y queda un parpadeo; más allá está sin comprobar. Solo se ha probado en un equipo: Windows 11 con una NVIDIA RTX 3050 y Direct3D 11.
+
+*English: an early, experimental attempt at a native PC port of PMD: Rescue Team DX by static recompilation, built on the OpenSmash-Ultimate platform. It boots, plays the intro, starts a new game and reaches the first dungeon, where it is slow (about 11 frames a second) and still flickers. Tested on one machine only.*
 
 > [!IMPORTANT]
 > **Este repositorio no contiene el juego.** No incluye archivos del juego, claves, firmware, partidas guardadas ni código generado a partir del juego, y nunca los incluirá. Necesitas tu propia copia, volcada de tu propia consola.
@@ -17,7 +19,7 @@ La recompilación estática traduce el código ARM64 del juego a C una sola vez,
 
 Todo el trabajo de base es de **[OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate)**: el recompilador (`tools/`), el runtime (`runtime/`) y el lanzador. Este repositorio parte de una copia de su rama `main` (commit `7930bdc`, 1 de diciembre de 2026) y la modifica. Su README original se conserva en [`README.OpenSmash.md`](README.OpenSmash.md), y su documentación en [`docs/`](docs/) describe la plataforma tal como es para el juego para el que fue creada.
 
-Si buscas un port que funcione hoy, es el suyo, no este.
+Si buscas un port terminado y jugable hoy, es el suyo (de su juego), no este.
 
 ## Qué se ha comprobado hasta ahora
 
@@ -31,7 +33,8 @@ Con el juego en su versión 1.0.2 (motor Unity 2018.3 con IL2CPP):
 | Generar el C de los tres módulos (`recomp.py all --generate-only`) | Funciona: 884 MB de C |
 | Compilar y enlazar (326 archivos de C, 428 objetos) | Funciona: ejecutable de 197 MB |
 | Aplicar la actualización 1.0.2 sobre los datos de la versión 1.0.0 (`tools/update.py`) | Funciona: 134.506 de 134.506 bloques verificados |
-| Arrancar | Funciona: el juego inicia, monta sus datos y su partida guardada, suena y avanza, a unos 55 fotogramas por segundo, sin detenerse |
+| Arrancar | Funciona: el juego inicia, monta sus datos y su partida guardada, suena y avanza sin detenerse; a unos 55 fotogramas por segundo en los menús y la intro, a unos 11 en la primera mazmorra |
+| Partida nueva | Funciona hasta la primera mazmorra: test de personalidad, elección de personaje y compañero, apodo (se acepta y se guarda), primera escena |
 | Imagen | Se dibujan la selección de idioma, la intro en 3D, la pantalla de título, el menú principal, el test de personalidad, la elección de personaje y compañero, el teclado de apodos, la primera escena de la historia y la primera mazmorra (lenta: ver fallos conocidos). El resto del juego está sin comprobar. La primera vez que se abre, compila los programas de sombreado del juego antes de la primera pantalla (alrededor de un minuto; el título de la ventana dice cuántos faltan) |
 
 ## Fallos conocidos
@@ -42,7 +45,10 @@ Con el juego en su versión 1.0.2 (motor Unity 2018.3 con IL2CPP):
 
 ## Qué falta
 
-- **Gráficos:** el traductor de gráficos se escribió para otro juego y Unity usa caminos que aquel no ejercita. Ya están resueltos los de la primera pantalla (superficies multimuestra, recorte de la imagen presentada, vértice base de los dibujos indexados); queda comprobar el resto del juego, pantalla por pantalla.
+- **Rendimiento:** lo primero. La mazmorra tiene que ir a su velocidad antes de poder llamarlo jugable.
+- **Gráficos:** el traductor de gráficos se escribió para otro juego y Unity usa caminos que aquel no ejercita. Están resueltos los que han ido apareciendo hasta la primera mazmorra (superficies multimuestra, recorte de la imagen presentada, vértice base, copias desde memoria, constantes de media precisión, «quads», varias instrucciones de shader); queda comprobar el resto del juego, pantalla por pantalla.
+- **Comodidad:** pantalla completa y más resolución que la de la consola, una tecla para acelerar el juego, nombre propio para el ejecutable.
+- **Generalizar:** separar lo específico de cada juego para que la plataforma sirva a otros.
 - **Runtime:** siguen sin sustituir de forma nativa muchas funciones del sistema que el juego importa (decodificación de vídeo, teclado en pantalla, tienda). Se irán añadiendo cuando el juego las llame.
 - **Instrucciones sin traducir:** quedan 6 en `main`, ninguna alcanzada todavía.
 
