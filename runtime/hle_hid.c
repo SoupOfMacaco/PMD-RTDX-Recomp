@@ -271,6 +271,7 @@ static void npad_state(u64 out, u32 id, u32 style) {
             lt = p.lt; rt = p.rt;
         }
         if (ph == NPAD_NO1 && !bench_on()) buttons |= scripted_buttons(&lx, &ly);
+        if (ph == NPAD_NO1 && !bench_on()) { u64 gfx_live_buttons(void); buttons |= gfx_live_buttons(); }   /* (SSBU_LIVE: PRESS) */
         if ((int)ph == keyboard_slot() && (!bench_on() || bench_pads())) buttons |= keyboard_buttons(&lx, &ly, &rx, &ry);
         if (menu_blocks_input() || (input_gate && !bench_on() && !input_seq_on() && !getenv("SSBU_INPUT"))) {
             buttons = 0; lx = ly = rx = ry = 0;   /* (the menu, or the shader preparation, has them; still connected) */

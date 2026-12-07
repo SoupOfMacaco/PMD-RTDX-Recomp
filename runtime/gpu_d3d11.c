@@ -3861,6 +3861,46 @@ static ID3D11ShaderResourceView *upload_raw(int stage, u32 slot, const void *dat
  * Here a stream is uploaded once into a buffer of its own; a later draw from the same bytes uses it. Within a
  * submission "the same bytes" is known as for the reuse below (untouched_since); in a later one the guest's
  * bytes are compared with the copy kept. SSBU_STREAM_CACHE=0: off. */
+/* SSBU_LIVE=<file> (a test aid): a text file read again whenever it changes, to steer one run instead of
+ * starting many - a run's way into a scene is not the same twice. Lines NAME=VALUE:
+ *   REUSE=0..3, KEPT=0/1, STREAMS=0/1   the renderer's reuse of uploads, as SSBU_UPLOAD_REUSE, SSBU_KEPT_CB, SSBU_STREAM_CACHE
+ *   QCAPTURE=<n>   a new number: the next SSBU_CAPTURE_MAX finished frames' surfaces go to <SSBU_CAPTURE>/q<n>
+ *   SHOT=<n>       a new number: the next picture shown is saved as <SSBU_CAPTURE>/shot_<n>.bmp
+ *   PRESS=<n>:<button>   a new number: that button (hle_hid.c's names) is held for a quarter second */
+static int live_hold = -1;
+static int live_reuse = -1, live_kept = -1, live_streams = -1, live_qcapture, live_shot, live_shot_done, live_press, live_frames, live_frames_done, live_frames_left;
+static volatile u64 live_buttons, live_buttons_until;
+u64 gfx_live_buttons(void) { return rt_now_ns() < live_buttons_until ? live_buttons : 0; }
+static void live_read(void) {
+    static const char *path; static int asked; static FILETIME seen;
+    if (!asked++) path = getenv("SSBU_LIVE");
+    if (!path) return;
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fa) || !CompareFileTime(&fa.ftLastWriteTime, &seen)) return;
+    seen = fa.ftLastWriteTime;
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[128];
+    while (fgets(line, sizeof line, f)) {
+        int v; char name[16];
+        if (sscanf(line, "REUSE=%d", &v) == 1) live_reuse = v;
+        else if (sscanf(line, "KEPT=%d", &v) == 1) live_kept = v;
+        else if (sscanf(line, "STREAMS=%d", &v) == 1) live_streams = v;
+        else if (sscanf(line, "QCAPTURE=%d", &v) == 1) live_qcapture = v;
+        else if (sscanf(line, "SHOT=%d", &v) == 1) live_shot = v;
+        else if (sscanf(line, "HOLD=%d", &v) == 1) live_hold = v;   /* 1: a picture is shown only between the game's frames (see d3d11_present) */
+        else if (sscanf(line, "FRAMES=%d", &v) == 1) live_frames = v;   /* a new number: the next SSBU_CAPTURE_MAX pictures shown, one after the other, to <SSBU_CAPTURE>/p<n> */
+        else if (sscanf(line, "PRESS=%d:%15[A-Z]", &v, name) == 2 && v != live_press) {
+            static const char *const B[] = {"A", "B", "X", "Y", "LSTICK", "RSTICK", "L", "R", "ZL", "ZR", "PLUS", "MINUS", "LEFT", "UP", "RIGHT", "DOWN"};
+            live_press = v;
+            for (int b = 0; b < 16; b++)
+                if (!strcmp(name, B[b])) { live_buttons = 1ull << b; live_buttons_until = rt_now_ns() + 250000000ull; }
+        }
+    }
+    fclose(f);
+    fprintf(stderr, "[live] reuse %d, kept %d, streams %d, qcapture %d, shot %d, press %d\n", live_reuse, live_kept, live_streams, live_qcapture, live_shot, live_press);
+}
+
 #define STREAMS_SETS 256
 #define STREAMS_WAYS 4
 #define STREAMS_MIN 2048
@@ -3876,7 +3916,7 @@ u64 gfx_stat_streams_reused, gfx_stat_streams_compared, gfx_stat_streams_uploade
 static ID3D11ShaderResourceView *kept_stream(u64 va, u32 size) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("SSBU_STREAM_CACHE"); on = !(e && *e == '0'); }
-    if (!on || size < STREAMS_MIN || size > STREAMS_MAX) return NULL;
+    if (!(live_streams >= 0 ? live_streams : on) || size < STREAMS_MIN || size > STREAMS_MAX) return NULL;
     u64 g = gpu_va_contig(va, size);
     if (!g) return NULL;
     const u8 *src = P(const u8, g);
@@ -3973,6 +4013,7 @@ static ID3D11ShaderResourceView *upload_gpu(int stage, u32 slot, u64 va, u32 siz
      * a dungeon's ground and its shadows changed from frame to frame: measured on the scene's depth at each frame's
      * end, 3 and 2 each give the same picture every frame and 1 does not. Why the two together fail is not known.
      * 0: none; 2: only inside a submission. */
+    if (live_reuse >= 0) reuse_on = live_reuse;
     if (!reuse_on) keep = 0;
     if (keep) lu->tries++;
     if (keep && lu->srv && lu->va == va && lu->size == size && lu->gen == (lu->cls < RING_CLASSES ? rings[lu->cls].gen : 0)) {
@@ -5654,7 +5695,7 @@ static void bind_resources(const u32 *regs, const CbBinding cb[STAGES][18], int 
         if (cam_hunt_draw && stage == SHADER_VERTEX && cb[mstage][b].address && size >= 64) cam_hunt_cb(s, b, cb[mstage][b].address, size);
         static int kept_on = -1;   /* SSBU_KEPT_CB=0 (a test): none kept on the GPU */
         if (kept_on < 0) { const char *e = getenv("SSBU_KEPT_CB"); kept_on = !(e && *e == '0'); }
-        if (kept_on && size >= 0x1000 && cb[mstage][b].address && !draw_logging && (srv[b] = kept_cb(cb[mstage][b].address, size)))
+        if ((live_kept >= 0 ? live_kept : kept_on) && size >= 0x1000 && cb[mstage][b].address && !draw_logging && (srv[b] = kept_cb(cb[mstage][b].address, size)))
             continue;   /* big ones stay on the GPU */
         if (size > gfx_stat_biggest_cb.size) {   /* (for the statistics: the largest one lately) */
             gfx_stat_biggest_cb.size = size;
@@ -6036,6 +6077,16 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
     if (!vs || (ps_g && !ps) || topo == D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED) {
         gfx_stat_skipped++;
         if (topo == D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED) gfx_skip_topology++; else gfx_skip_shader++;
+        {   /* (which draws are left out, and why: the first of each program, and a count) */
+            static u32 told; static u64 total;
+            total++;
+            if (told < 60 && (total < 20 || !(total & (total - 1)))) {
+                told++;
+                fprintf(stderr, "[gfx] draw left out (%llu so far, frame %llu): vs %s state %d, ps %s state %d%s, topology %#x\n", (unsigned long long)total,
+                        (unsigned long long)frame_no, vs_e ? vs_e->name : "(none)", vs_e ? (int)vs_e->state : -1, ps_e ? ps_e->name : "(none)",
+                        ps_e ? (int)ps_e->state : -1, pa_e ? " (alpha-tested variant)" : "", begin & 0xFFFF);
+            }
+        }
         leave();
         return;
     }
@@ -6067,7 +6118,11 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
             if (!rt_w) { rt_w = sf->width; rt_h = sf->height; rt_sx = sf->sx; rt_sy = sf->sy; }
         }
     }
-    if (!rt_w) { gfx_stat_skipped++; gfx_skip_target++; leave(); return; }
+    if (!rt_w) {
+        static u32 told_t;
+        if (told_t++ < 20) fprintf(stderr, "[gfx] draw left out: no target (frame %llu), ct select %#x\n", (unsigned long long)frame_no, sel);
+        gfx_stat_skipped++; gfx_skip_target++; leave(); return;
+    }
     {   /* SSBU_GFX_WINDOW_DRAWS=<n> (a test aid): only the first n draws of a frame into a window-sized
          * target are made, to see what each one adds to the picture */
         static int limit = -2;
@@ -6763,9 +6818,12 @@ void d3d11_capture_at_queue(void) {
         if (getenv("SSBU_CAPTURE_MAX")) most = atoi(getenv("SSBU_CAPTURE_MAX"));
         if (getenv("SSBU_CAPTURE_AFTER")) after = (u64)(atof(getenv("SSBU_CAPTURE_AFTER")) * 1e9);
     }
-    if (!on || count >= most || rt_now_ns() < after || !enter()) return;
+    static int phase;
+    if (live_qcapture != phase) { phase = live_qcapture; count = 0; }
+    if (!on || count >= most || rt_now_ns() < after || (getenv("SSBU_LIVE") && !phase) || !enter()) return;
     char sub[1100];
-    snprintf(sub, sizeof sub, "%s/q", dir);
+    if (phase) snprintf(sub, sizeof sub, "%s/q%d", dir, phase);
+    else snprintf(sub, sizeof sub, "%s/q", dir);
     CreateDirectoryA(sub, NULL);
     capture_surfaces(sub, count++);
     forget_draw_state();
@@ -6789,6 +6847,28 @@ static int capture_fight_window(void) {
 }
 
 static void capture(ID3D11Texture2D *back, ID3D11Texture2D *window) {
+    live_read();
+    if (live_shot != live_shot_done && getenv("SSBU_CAPTURE")) {   /* (SSBU_LIVE: SHOT=<n>) */
+        char shot[1024];
+        snprintf(shot, sizeof shot, "%s/shot_%d.bmp", getenv("SSBU_CAPTURE"), live_shot);
+        save_bmp(back, shot);
+        live_shot_done = live_shot;
+    }
+    if (live_frames != live_frames_done && getenv("SSBU_CAPTURE")) {
+        live_frames_done = live_frames;
+        live_frames_left = getenv("SSBU_CAPTURE_MAX") ? atoi(getenv("SSBU_CAPTURE_MAX")) : 40;
+        char sub[1024];
+        snprintf(sub, sizeof sub, "%s/p%d", getenv("SSBU_CAPTURE"), live_frames);
+        CreateDirectoryA(sub, NULL);
+    }
+    if (live_frames_left > 0) {
+        static int total;
+        if (live_frames_left == (getenv("SSBU_CAPTURE_MAX") ? atoi(getenv("SSBU_CAPTURE_MAX")) : 40)) total = live_frames_left;
+        char pf[1024];
+        snprintf(pf, sizeof pf, "%s/p%d/frame_%03d.bmp", getenv("SSBU_CAPTURE"), live_frames, total - live_frames_left);
+        save_bmp(back, pf);
+        live_frames_left--;
+    }
     static const char *dir;
     static int checked, count;
     static u64 last;
@@ -7562,6 +7642,15 @@ void hitch_present(void);      /* debug_profile.c */
 static u64 last_present_guest;   /* (gfx_present_again) */
 static volatile LONG presented_once;
 void d3d11_present(u64 guest, u32 width, u32 height) {
+    {   /* SSBU_PRESENT_HOLD / SSBU_LIVE's HOLD (a test): wait, at most 12 ms, for the game to be between frames */
+        extern volatile int gpu_frame_open;
+        static int hold = -1;
+        if (hold < 0) hold = getenv("SSBU_PRESENT_HOLD") != NULL;
+        if (live_hold >= 0 ? live_hold : hold) {
+            u64 t0 = rt_now_ns();
+            while (gpu_frame_open && rt_now_ns() - t0 < 12000000ull) SwitchToThread();
+        }
+    }
     (void)width; (void)height;
     if (!enter()) return;
     { void gpu_lat_shown_note(u64 g); gpu_lat_shown_note(guest); }   /* (SSBU_LAT_TRACE: the picture's logic frame, gpu.c) */
