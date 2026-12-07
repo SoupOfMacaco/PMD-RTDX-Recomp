@@ -3887,7 +3887,17 @@ static ID3D11ShaderResourceView *kept_stream(u64 va, u32 size) {
     }
     if (e) {
         e->used = ++kept_stream_clock;
-        if (untouched_since(e->batch, e->seq, g, size)) { gfx_stat_streams_reused++; return e->srv; }
+        if (untouched_since(e->batch, e->seq, g, size)) {
+            static int check = -1; static u32 told;   /* SSBU_REUSE_CHECK (a test): is what is taken as unchanged unchanged? */
+            if (check < 0) check = getenv("SSBU_REUSE_CHECK") != NULL;
+            if (check && memcmp(src, e->copy, size)) {
+                u32 first = 0, last = size - 1;
+                while (first < size && src[first] == e->copy[first]) first++;
+                while (last > first && src[last] == e->copy[last]) last--;
+                if (told++ < 40) fprintf(stderr, "[reuse] stream %#llx + %#x changed inside submission %llu with no write logged: bytes %#x..%#x (frame %llu)\n",
+                                         (unsigned long long)va, size, (unsigned long long)gpu_stat_batches, first, last, (unsigned long long)gfx_stat_presented);
+            } else { gfx_stat_streams_reused++; return e->srv; }
+        }
         gfx_stat_streams_compared += size;
         if (!memcmp(src, e->copy, size)) {
             e->batch = gpu_stat_batches;
@@ -3956,15 +3966,31 @@ static ID3D11ShaderResourceView *upload_gpu(int stage, u32 slot, u64 va, u32 siz
         lu->tries = lu->hits = 0;
     }
     if (gfx_stat_presented < lu->paused_to) keep = 0;
+    static int reuse_on = -1;   /* SSBU_UPLOAD_REUSE=0 (a test): every upload is made, none compared */
+    if (reuse_on < 0) { const char *e = getenv("SSBU_UPLOAD_REUSE"); reuse_on = e && *e >= '0' && *e <= '3' ? *e - '0' : 3; }
+    /* PMD port: 3 is the default here - an upload is used again only when the guest's bytes equal the copy kept of
+     * what was uploaded, never on the word that nothing wrote them in this submission. With both (1, the original)
+     * a dungeon's ground and its shadows changed from frame to frame: measured on the scene's depth at each frame's
+     * end, 3 and 2 each give the same picture every frame and 1 does not. Why the two together fail is not known.
+     * 0: none; 2: only inside a submission. */
+    if (!reuse_on) keep = 0;
     if (keep) lu->tries++;
     if (keep && lu->srv && lu->va == va && lu->size == size && lu->gen == (lu->cls < RING_CLASSES ? rings[lu->cls].gen : 0)) {
-        if (untouched_since(lu->batch, lu->seq, g, size)) {   /* compared already in this submission, and not written since */
+        static int check_lu = -1; static u32 told_lu;
+        if (check_lu < 0) check_lu = getenv("SSBU_REUSE_CHECK") != NULL;
+        int same_batch = reuse_on != 3 && untouched_since(lu->batch, lu->seq, g, size);
+        if (same_batch && check_lu && memcmp(src, lu->copy, size)) {
+            same_batch = 0;
+            if (told_lu++ < 40) fprintf(stderr, "[reuse] slot %u of stage %d, %#llx + %#x, changed inside submission %llu with no write logged (frame %llu)\n", slot, stage,
+                                        (unsigned long long)va, size, (unsigned long long)gpu_stat_batches, (unsigned long long)gfx_stat_presented);
+        }
+        if (same_batch) {   /* compared already in this submission, and not written since */
             lu->hits++;
             gfx_stat_reused++;
             return lu->srv;
         }
         gfx_stat_reuse_compared += size;
-        if (!memcmp(src, lu->copy, size)) {
+        if (reuse_on != 2 && !memcmp(src, lu->copy, size)) {
             lu->batch = gpu_stat_batches;
             lu->seq = wrote_seq;
             lu->hits++;
@@ -5626,7 +5652,9 @@ static void bind_resources(const u32 *regs, const CbBinding cb[STAGES][18], int 
             if (m) { srv[b] = upload_raw(stage, b, m, size); continue; }
         }
         if (cam_hunt_draw && stage == SHADER_VERTEX && cb[mstage][b].address && size >= 64) cam_hunt_cb(s, b, cb[mstage][b].address, size);
-        if (size >= 0x1000 && cb[mstage][b].address && !draw_logging && (srv[b] = kept_cb(cb[mstage][b].address, size)))
+        static int kept_on = -1;   /* SSBU_KEPT_CB=0 (a test): none kept on the GPU */
+        if (kept_on < 0) { const char *e = getenv("SSBU_KEPT_CB"); kept_on = !(e && *e == '0'); }
+        if (kept_on && size >= 0x1000 && cb[mstage][b].address && !draw_logging && (srv[b] = kept_cb(cb[mstage][b].address, size)))
             continue;   /* big ones stay on the GPU */
         if (size > gfx_stat_biggest_cb.size) {   /* (for the statistics: the largest one lately) */
             gfx_stat_biggest_cb.size = size;
@@ -6631,14 +6659,14 @@ static void capture_surfaces(const char *dir, int frame) {
      * none before that many seconds (a frame's surfaces are hundreds of MB: only where they are wanted) */
     const char *from = getenv("SSBU_CAPTURE_SURFACES_FROM");
     if (from && rt_now_ns() < (u64)(atof(from) * 1e9)) return;
-    u32 only_w = 0, only_h = 0;
-    sscanf(getenv("SSBU_CAPTURE_SURFACES"), "%ux%u", &only_w, &only_h);
+    u32 only_w = 0, only_h = 0, also_w = 0, also_h = 0;   /* (<w>x<h>, or two sizes: <w>x<h>,<w>x<h>) */
+    sscanf(getenv("SSBU_CAPTURE_SURFACES"), "%ux%u,%ux%u", &only_w, &only_h, &also_w, &also_h);
     if (!only_h) capture_textures(dir, frame);
     for (u32 i = 0; i < nsurfaces; i++) {
         Surface *s = &surfaces[i];
         if (!s->tex || !s->srv) continue;
         if (s->depth && !getenv("SSBU_CAPTURE_DEPTH")) continue;   /* (SSBU_CAPTURE_DEPTH: depth targets too, their depth as red) */
-        if (only_h && (s->width != only_w || s->height != only_h)) continue;
+        if (only_h && (s->width != only_w || s->height != only_h) && (s->width != also_w || s->height != also_h)) continue;
         char path[1024];
         snprintf(path, sizeof path, "%s/surf_%03d_%llx_fmt%x.bmp", dir, frame, s->guest, s->format);
         save_surface_bmp(s, blit_ps, path);
@@ -6719,6 +6747,29 @@ static void save_bmp(ID3D11Texture2D *back, const char *path) {
         ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)staging, 0);
     }
     ID3D11Texture2D_Release(staging);
+}
+
+/* SSBU_CAPTURE_AT_QUEUE=1 (with SSBU_CAPTURE, SSBU_CAPTURE_SURFACES, SSBU_CAPTURE_AFTER, SSBU_CAPTURE_MAX): the surfaces
+ * are saved when the game hands a finished frame to the display (ipc_vi.c, QueueBuffer) - all of that frame
+ * drawn and nothing of the next - as qsurf_<n>_...: at a present the game may be half way through its next
+ * frame, and a shadow map or a mask saved then is whatever that frame has drawn so far. */
+void d3d11_capture_at_queue(void) {
+    static int on = -1, count, most = 40;
+    static u64 after;
+    static const char *dir;
+    if (on < 0) {
+        dir = getenv("SSBU_CAPTURE");
+        on = dir && getenv("SSBU_CAPTURE_AT_QUEUE") && getenv("SSBU_CAPTURE_SURFACES");
+        if (getenv("SSBU_CAPTURE_MAX")) most = atoi(getenv("SSBU_CAPTURE_MAX"));
+        if (getenv("SSBU_CAPTURE_AFTER")) after = (u64)(atof(getenv("SSBU_CAPTURE_AFTER")) * 1e9);
+    }
+    if (!on || count >= most || rt_now_ns() < after || !enter()) return;
+    char sub[1100];
+    snprintf(sub, sizeof sub, "%s/q", dir);
+    CreateDirectoryA(sub, NULL);
+    capture_surfaces(sub, count++);
+    forget_draw_state();
+    leave();
 }
 
 /* SSBU_CAPTURE_FROM / SSBU_CAPTURE_TO=<fight frame>: captures only inside that span of a fight

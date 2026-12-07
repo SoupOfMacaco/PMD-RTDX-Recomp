@@ -953,6 +953,7 @@ static void transact(u32 code, In *in, Out *out, Cpu *c) {
                           lat_line("Q %.3f %u %d %u %d\n", lat_ms(), vi_lat_tick(), game_fight_on(), slot, lat_draw_entry); }
             queue.slots[slot].gpu_mark = gpu_queue_mark();
             gpu_queue_frame_end();
+            { void d3d11_capture_at_queue(void); d3d11_capture_at_queue(); }   /* (a test: SSBU_CAPTURE_AT_QUEUE) */
             {   int interp_probe_on(void); void interp_probe_frame(u64 mark, u32 ticks);
                 /* (SSBU_INTERP_PROBE, gpu_interp_probe.c: the picture's submissions, and the logic frames its pass ran) */
                 if (interp_probe_on() == 1) interp_probe_frame(queue.slots[slot].gpu_mark, *P(u32, 0x710523d000ull));

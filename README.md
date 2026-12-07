@@ -55,7 +55,7 @@ En otro equipo, otra gráfica u otro sistema no se ha probado nada: lo que funci
 
 ## Fallos conocidos
 
-- **Sombras de más, y que parpadean:** en la mazmorra aparecen manchas oscuras rayadas sobre arbustos y rocas que en el juego original no están, y además aparecen y desaparecen de un fotograma a otro (es lo que hace que el terreno «salte»). Lo comprobado: el juego emite siempre los mismos dibujos; la máscara de sombras sale unas veces vacía (lo correcto) y otras con esas manchas; no es el sesgo de profundidad (32 veces más no cambia nada) ni el hilo de GPU. Causa sin encontrar.
+- **Sombras rayadas sobre arbustos y rocas:** en la mazmorra hay manchas oscuras rayadas más grandes que en el juego original. Ya no parpadean (ver los cambios), pero su tamaño y posición están sin contrastar con el original.
 - **Primer arranque:** además de la compilación inicial, una pausa de unos 20 s por un único programa.
 
 ## Qué falta
@@ -86,6 +86,8 @@ En otro equipo, otra gráfica u otro sistema no se ha probado nada: lo que funci
 - `runtime/kernel.c`: `GetThreadContext3` ya no escribe justo debajo del puntero de pila del hilo pausado (pisaba las variables locales de la función en curso en cada recolección de basura), sino mucho más abajo.
 - `runtime/gpu_d3d11.c`, `runtime/maxwell3d.h`: el sesgo de profundidad de los polígonos (unidades, pendiente y tope), que no se pasaba a Direct3D. El juego lo usa al dibujar su mapa de sombras.
 - `runtime/gpu_queue.c`: cada envío a la GPU ha terminado de dibujarse cuando vuelve la llamada que lo hizo (`SSBU_GPU_FRAME_SYNC`, 3 por defecto). Unity dibuja en un hilo propio mientras su hilo principal prepara el fotograma siguiente; con el dibujo atrasado, un fotograma lento salía sin terreno.
+- `runtime/gpu_d3d11.c`: una subida pequeña (constantes, flujos cortos) se reutiliza solo si los bytes del juego son iguales a la copia de lo subido (`SSBU_UPLOAD_REUSE`, 3 por defecto). Con la forma original (1), que además daba por buena la subida anterior «si nada escribió ahí en este envío», el terreno y las sombras de la mazmorra cambiaban de un fotograma a otro: medido sobre la profundidad de la escena al final de cada fotograma, con 3 es idéntica fotograma tras fotograma. La causa exacta de que las dos formas juntas fallen no se ha encontrado.
+- `runtime/gpu_d3d11.c`, `runtime/ipc_vi.c`: `SSBU_CAPTURE_AT_QUEUE` vuelca las superficies cuando el juego entrega un fotograma terminado (al presentar, el juego puede ir ya por la mitad del siguiente); `SSBU_CAPTURE_SURFACES` admite dos tamaños; `SSBU_REUSE_CHECK`, `SSBU_KEPT_CB`.
 - `runtime/hle_offline.c`: el objeto del filtro de palabras recibe la tabla virtual del SDK; el juego lo destruye a través de ella y se cerraba al confirmar un apodo.
 - `runtime/hle_offline.c`: el filtro de palabras de la consola (`nn::ngc::ProfanityFilter`) con la firma que usa este juego.
 - `tools/dev/shader_op_overlaps.py`: comprueba que ningún patrón de instrucción de shader pisa a otro. `SSBU_GFX_LOG_TARGET=<ancho>x<alto>` registra los dibujos sobre un destino de ese tamaño.
