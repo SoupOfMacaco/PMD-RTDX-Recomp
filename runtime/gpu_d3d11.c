@@ -3638,7 +3638,7 @@ static Shader *find_shader_ex(u64 g, int stage, u32 vs_outputs, const CbBinding 
  * making overlaps; the optional alpha-test variant is not waited for (the plain one draws
  * meanwhile). A program not in the cache is not waited for: that would be a full compile. */
 static u64 frame_no;          /* frames presented so far (Surface.first_frame) */
-static u32 shadow_draws; static u64 shadow_indices;   /* (a test: draws into 1024x512 targets this frame, and their vertices) */
+static u32 shadow_draws; static u64 shadow_indices, shadow_hash;   /* (a test: draws into 1024x512 targets this frame, and their vertices) */
 static u64 indexed_count_of(const u32 *regs);
 static u64 frame_waited_ms;   /* what this frame's draws have waited for their programs (wait_cached_shader's budget) */
 static void wait_cached_shader(Shader *s, int stage, int fresh_target) {
@@ -6056,7 +6056,12 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
             fprintf(stderr, "[draw] -- a %dx%d target is drawn into (frame %llu): logging the rest of this frame\n", tw, th, (unsigned long long)frame_no);
         }
     }
-    if (rt_w == 1024 && rt_h == 512) { shadow_draws++; shadow_indices += indexed_count_of(regs); }   /* (SSBU_LOG_SHADOW, at the present) */
+    if ((rt_w == 1024 && rt_h == 512) || (rt_w == 2048 && rt_h == 1024)) {   /* (SSBU_LOG_SHADOW, at the present) */
+        shadow_draws++;
+        shadow_indices += indexed_count_of(regs);
+        shadow_hash = (shadow_hash ^ (instance_counter + regs[M_GLOBAL_BASE_INSTANCE] * 131u + (begin >> 26) * 7919u)) * 1099511628211ull;
+        shadow_hash = (shadow_hash ^ regs[M_VIEWPORT_SCALE(0) + 3] ^ ((u64)regs[M_VIEWPORT_SCALE(0)] << 32)) * 1099511628211ull;
+    }
     for (u32 i = 0; i < 8; i++) if (rts[i] && !rts[i]->first_frame) rts[i]->first_frame = frame_no + 1;
     if (zsf && !zsf->first_frame) zsf->first_frame = frame_no + 1;
     /* targets of different sizes: the bigger colour ones drawn through stand-ins (see mixed_targets) */
@@ -6135,6 +6140,30 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
     rd.FrontCounterClockwise = (regs[M_FRONT_FACE] == 0x901) != flipped;
     rd.DepthClipEnable = TRUE;
     rd.ScissorEnable = TRUE;
+    {   /* PMD port: the depth offset of filled polygons (GL's polygon offset: units of the depth buffer's smallest
+         * step, a factor of the polygon's slope, a clamp). It was not passed on at all. A shadow map is drawn with
+         * one so that a surface does not shadow itself: without it every lit surface was striped with its own
+         * shadow - the hatched dark patches on the ground and the bushes of a dungeon, which also came and went
+         * from frame to frame as the stripes moved. Direct3D's three numbers mean the same.
+         * SSBU_DEPTH_BIAS=0: none, as before. */
+        static int bias_on = -1;
+        static float bias_mul = 1.0f;
+        if (bias_on < 0) { const char *e = getenv("SSBU_DEPTH_BIAS"); bias_on = !(e && *e == '0'); if (e && atof(e) > 0) bias_mul = (float)atof(e); }
+        if (bias_on && (regs[M_POLYGON_OFFSET_FILL_ENABLE] & 1)) {
+            float units = f32_of(regs[M_DEPTH_BIAS]), slope = f32_of(regs[M_SLOPE_SCALE_DEPTH_BIAS]), clamp = f32_of(regs[M_DEPTH_BIAS_CLAMP]);
+            if (units == units && slope == slope && clamp == clamp) {   /* (not NaN) */
+                if (units > 1e6f) units = 1e6f;
+                if (units < -1e6f) units = -1e6f;
+                units *= bias_mul;   /* (a test: SSBU_DEPTH_BIAS=<factor>) */
+                rd.DepthBias = (INT)(units < 0 ? units - 0.5f : units + 0.5f);
+                rd.SlopeScaledDepthBias = slope;
+                rd.DepthBiasClamp = clamp;
+            }
+        }
+        if (draw_logging && (regs[M_POLYGON_OFFSET_FILL_ENABLE] & 1))
+            fprintf(stderr, "[draw]   depth bias: units %g, slope %g, clamp %g\n", f32_of(regs[M_DEPTH_BIAS]), f32_of(regs[M_SLOPE_SCALE_DEPTH_BIAS]),
+                    f32_of(regs[M_DEPTH_BIAS_CLAMP]));
+    }
     if (gfx_debug() & 4) rd.CullMode = D3D11_CULL_NONE;
     ID3D11RasterizerState *rs = raster_state(&rd);
     if (cur.rs != rs) { ID3D11DeviceContext_RSSetState(ctx, rs); cur.rs = rs; }
@@ -6607,7 +6636,8 @@ static void capture_surfaces(const char *dir, int frame) {
     if (!only_h) capture_textures(dir, frame);
     for (u32 i = 0; i < nsurfaces; i++) {
         Surface *s = &surfaces[i];
-        if (!s->tex || s->depth || !s->srv) continue;
+        if (!s->tex || !s->srv) continue;
+        if (s->depth && !getenv("SSBU_CAPTURE_DEPTH")) continue;   /* (SSBU_CAPTURE_DEPTH: depth targets too, their depth as red) */
         if (only_h && (s->width != only_w || s->height != only_h)) continue;
         char path[1024];
         snprintf(path, sizeof path, "%s/surf_%03d_%llx_fmt%x.bmp", dir, frame, s->guest, s->format);
@@ -7580,9 +7610,11 @@ void d3d11_present(u64 guest, u32 width, u32 height) {
     {   /* SSBU_LOG_SHADOW (a test): a line when a frame's draws into 1024x512 targets differ from the frame before's */
         static int on = -1; static u32 was_d; static u64 was_i;
         if (on < 0) on = getenv("SSBU_LOG_SHADOW") != NULL;
-        if (on && (shadow_draws != was_d || shadow_indices != was_i))
-            fprintf(stderr, "[shadow] frame %llu: %u draws, %llu vertices (before: %u, %llu)\n", (unsigned long long)frame_no, shadow_draws, (unsigned long long)shadow_indices, was_d, (unsigned long long)was_i);
-        was_d = shadow_draws; was_i = shadow_indices; shadow_draws = 0; shadow_indices = 0;
+        static u64 was_h;
+        if (on && (shadow_draws != was_d || shadow_indices != was_i || shadow_hash != was_h))
+            fprintf(stderr, "[shadow] frame %llu: %u draws, %llu vertices, instance numbers and viewports %016llx (before: %u, %llu, %016llx)\n", (unsigned long long)frame_no, shadow_draws,
+                    (unsigned long long)shadow_indices, (unsigned long long)shadow_hash, was_d, (unsigned long long)was_i, (unsigned long long)was_h);
+        was_d = shadow_draws; was_i = shadow_indices; was_h = shadow_hash; shadow_draws = 0; shadow_indices = 0; shadow_hash = 0;
     }
     window_draws = 0;
     frame_no++;

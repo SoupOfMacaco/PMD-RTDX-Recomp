@@ -69,6 +69,9 @@
 #define M_BACK_STENCIL_FUNC        0x569
 #define M_SRGB_WRITE               0x56E
 #define M_DEPTH_BIAS               0x56F
+#define M_SLOPE_SCALE_DEPTH_BIAS   0x56B   /* (float: the factor of the polygon's depth slope) */
+#define M_DEPTH_BIAS_CLAMP         0x61F
+#define M_POLYGON_OFFSET_FILL_ENABLE 0x372
 #define M_PROGRAM_REGION           0x582                  /* + 0 address hi, 1 lo */
 #define M_END                      0x585
 #define M_BEGIN                    0x586                  /* topology in bits 0-15; instance next/continue bits 26, 27 */

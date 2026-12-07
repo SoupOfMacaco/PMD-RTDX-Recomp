@@ -55,7 +55,7 @@ En otro equipo, otra gráfica u otro sistema no se ha probado nada: lo que funci
 
 ## Fallos conocidos
 
-- **Sombras que parpadean:** en la mazmorra, de vez en cuando falta parte de las sombras del terreno durante un fotograma. El juego emite los mismos dibujos; la causa está sin encontrar.
+- **Sombras de más, y que parpadean:** en la mazmorra aparecen manchas oscuras rayadas sobre arbustos y rocas que en el juego original no están, y además aparecen y desaparecen de un fotograma a otro (es lo que hace que el terreno «salte»). Lo comprobado: el juego emite siempre los mismos dibujos; la máscara de sombras sale unas veces vacía (lo correcto) y otras con esas manchas; no es el sesgo de profundidad (32 veces más no cambia nada) ni el hilo de GPU. Causa sin encontrar.
 - **Primer arranque:** además de la compilación inicial, una pausa de unos 20 s por un único programa.
 
 ## Qué falta
@@ -84,6 +84,8 @@ En otro equipo, otra gráfica u otro sistema no se ha probado nada: lo que funci
 - `runtime/gpu_queue.c`, `runtime/ipc_vi.c`: el primer envío de un fotograma espera a que el anterior haya terminado de dibujarse. Unity reutiliza por turnos la memoria de sus constantes y vértices; con la cola de GPU atrasada, un fotograma se dibujaba con los datos del siguiente (sombras y fondo que saltaban al mover la cámara). `SSBU_GPU_FRAME_SYNC=0` lo desactiva.
 - `runtime/gpu_d3d11.c`: los flujos de vértices se guardan en la GPU por dirección y tamaño y se reutilizan entre dibujos y entre fotogramas mientras sus bytes no cambien. Unity dibuja cada malla varias veces por fotograma desde búferes de cientos de KB; antes cada dibujo volvía a subir el suyo: 182 MB por fotograma en la primera mazmorra (15 fotogramas por segundo), ahora unos 22 MB (60). `SSBU_STREAM_CACHE=0` lo desactiva.
 - `runtime/kernel.c`: `GetThreadContext3` ya no escribe justo debajo del puntero de pila del hilo pausado (pisaba las variables locales de la función en curso en cada recolección de basura), sino mucho más abajo.
+- `runtime/gpu_d3d11.c`, `runtime/maxwell3d.h`: el sesgo de profundidad de los polígonos (unidades, pendiente y tope), que no se pasaba a Direct3D. El juego lo usa al dibujar su mapa de sombras.
+- `runtime/gpu_queue.c`: cada envío a la GPU ha terminado de dibujarse cuando vuelve la llamada que lo hizo (`SSBU_GPU_FRAME_SYNC`, 3 por defecto). Unity dibuja en un hilo propio mientras su hilo principal prepara el fotograma siguiente; con el dibujo atrasado, un fotograma lento salía sin terreno.
 - `runtime/hle_offline.c`: el objeto del filtro de palabras recibe la tabla virtual del SDK; el juego lo destruye a través de ella y se cerraba al confirmar un apodo.
 - `runtime/hle_offline.c`: el filtro de palabras de la consola (`nn::ngc::ProfanityFilter`) con la firma que usa este juego.
 - `tools/dev/shader_op_overlaps.py`: comprueba que ningún patrón de instrucción de shader pisa a otro. `SSBU_GFX_LOG_TARGET=<ancho>x<alto>` registra los dibujos sobre un destino de ese tamaño.

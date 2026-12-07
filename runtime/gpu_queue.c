@@ -215,14 +215,23 @@ int gpu_threaded(void) {
  * SSBU_GPU_FRAME_SYNC=0: as before. */
 static u64 frame_mark;
 static int frame_pending;
+/* 3 (the default): every submission has run when the call that made it returns. Unity draws on a thread of its
+ * own while its main thread goes on to the next frame, and some of what a frame's commands read - what the main
+ * thread writes - is only good until then: on the console the GPU has long read it. Waiting at the frame's end
+ * (2) left that open; in a frame drawn slowly the whole ground was missing, in a quick one part of its
+ * shadows. The GPU thread still does the drawing; the game waits for it, a frame's 9 ms here. */
+static int frame_sync_mode(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("SSBU_GPU_FRAME_SYNC"); on = e && *e >= '0' && *e <= '3' ? *e - '0' : 3; }
+    return on;
+}
 void gpu_queue_frame_end(void) {
     /* 2 (the default): the frame's end itself waits until all of the frame has run. With 1 - only the next
      * frame's first submission waits - the game went on writing the next frame's data while this one was
      * still being drawn, and a frame now and then lost part of its shadows (the casters' data, read late).
      * The frame is drawn in under 10 ms here; what is given up is building one frame while the last draws. */
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("SSBU_GPU_FRAME_SYNC"); on = e && *e >= '0' && *e <= '2' ? *e - '0' : 2; }
-    if (!on || enabled != 1) return;
+    int on = frame_sync_mode();
+    if (!on || on == 3 || enabled != 1) return;
     AcquireSRWLockExclusive(&lock);
     frame_mark = queued;
     frame_pending = 1;
@@ -251,6 +260,10 @@ void gpu_queue_submit(u32 channel, const u64 *entries, u32 count, u32 syncpoint,
     memcpy(j->entries, entries, sizeof *entries * count);   /* (the driver reuses its array) */
     queued++;
     WakeConditionVariable(&work);
+    if (enabled == 1 && frame_sync_mode() == 3) {
+        u64 mine = queued;
+        while ((i64)(mine - done) > 0) SleepConditionVariableSRW(&progress, &lock, INFINITE, 0);
+    }
     ReleaseSRWLockExclusive(&lock);
 }
 
