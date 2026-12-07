@@ -216,12 +216,20 @@ int gpu_threaded(void) {
 static u64 frame_mark;
 static int frame_pending;
 void gpu_queue_frame_end(void) {
+    /* 2 (the default): the frame's end itself waits until all of the frame has run. With 1 - only the next
+     * frame's first submission waits - the game went on writing the next frame's data while this one was
+     * still being drawn, and a frame now and then lost part of its shadows (the casters' data, read late).
+     * The frame is drawn in under 10 ms here; what is given up is building one frame while the last draws. */
     static int on = -1;
-    if (on < 0) { const char *e = getenv("SSBU_GPU_FRAME_SYNC"); on = !(e && *e == '0'); }
+    if (on < 0) { const char *e = getenv("SSBU_GPU_FRAME_SYNC"); on = e && *e >= '0' && *e <= '2' ? *e - '0' : 2; }
     if (!on || enabled != 1) return;
     AcquireSRWLockExclusive(&lock);
     frame_mark = queued;
     frame_pending = 1;
+    if (on == 2) {
+        while ((i64)(frame_mark - done) > 0) SleepConditionVariableSRW(&progress, &lock, INFINITE, 0);
+        frame_pending = 0;
+    }
     ReleaseSRWLockExclusive(&lock);
 }
 

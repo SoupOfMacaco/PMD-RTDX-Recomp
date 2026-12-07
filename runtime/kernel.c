@@ -1752,7 +1752,10 @@ static void system_call(Cpu *c, u32 n) {
             KThread *t = o->thread;
             CONTEXT hc;
             hc.ContextFlags = CONTEXT_INTEGER | CONTEXT_CONTROL;
-            if (t->paused && t->host && !t->exited && GetThreadContext(t->host, &hc)) {
+            static int host_roots = -1;   /* SSBU_GC_HOST_ROOTS=0 (a test): the registers in the Cpu alone */
+            if (host_roots < 0) { const char *e = getenv("SSBU_GC_HOST_ROOTS"); host_roots = !(e && *e == '0'); }
+            static u64 asked; if (!(asked++ & 0x3FF) && getenv("SSBU_GC_LOG")) fprintf(stderr, "[gc] thread contexts read: %llu (at %.2f s)\n", (unsigned long long)asked, now_ns() / 1e9);
+            if (host_roots && t->paused && t->host && !t->exited && GetThreadContext(t->host, &hc)) {
                 u64 found[512];
                 u32 n = 0;
 #define GC_ROOT(v) do { u64 v_ = (u64)(v); if (n < 512 && (v_ - ALIAS_BASE < ALIAS_SIZE || v_ - HEAP_BASE < HEAP_LIMIT)) found[n++] = v_; } while (0)
@@ -1766,10 +1769,19 @@ static void system_call(Cpu *c, u32 n) {
                     for (u64 a = lo; a + 8 <= end; a += 8) GC_ROOT(*(const u64 *)(uintptr_t)a);
                 }
 #undef GC_ROOT
-                u64 sp = (tc->sp - 8ull * n) & ~15ull;
-                if (n && VirtualQuery(G2H(sp), &mi, sizeof mi) && mi.State == MEM_COMMIT
+                /* Where: well below the stack pointer in the Cpu, never just under it. That pointer is the one of
+                 * the thread's last call; the function it is in now may have taken its frame since and keeps the
+                 * new pointer in a host register, so its live frame lies under the Cpu's. Written right there (and
+                 * the gap cleared), the words went over that function's local variables at every collection: about
+                 * twice a second some thread's frame was overwritten - a frame drawn with no shadows, and whatever
+                 * else. GC_ROOTS_GAP below the Cpu's pointer nothing lives (a frame that large is not seen in this
+                 * game); what lies between is scanned as stack, which the live frame is. With less room than that
+                 * under the pointer, the registers alone are reported. */
+                enum { GC_ROOTS_GAP = 0x20000 };
+                u64 sp = (tc->sp - GC_ROOTS_GAP - 8ull * n) & ~15ull;
+                if (n && sp < tc->sp && VirtualQuery(G2H(sp), &mi, sizeof mi) && mi.State == MEM_COMMIT
+                    && !(mi.Protect & (PAGE_GUARD | PAGE_NOACCESS | PAGE_READONLY))
                     && (u64)(uintptr_t)mi.BaseAddress + mi.RegionSize >= (u64)(uintptr_t)G2H(tc->sp)) {
-                    memset(G2H(sp), 0, (size_t)(tc->sp - sp));
                     memcpy(G2H(sp), found, 8ull * n);
                     memcpy(out + 0xF8, &sp, 8);
                 }

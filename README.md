@@ -4,9 +4,9 @@
 
 **Estado: experimental. Arranca y se puede empezar una partida, pero todavía no es jugable de verdad.** Este repositorio es un intento temprano de llevar *PMD: Rescue Team DX* a PC como programa nativo mediante recompilación estática, usando como base la plataforma de [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate).
 
-A 5 de diciembre de 2026: el juego arranca con sonido, pasa la selección de idioma, la intro, el título y el menú, deja crear una partida nueva (test de personalidad, elección de personaje y compañero, apodo), muestra la primera escena de la historia y entra en la primera mazmorra. Ahí va lento (unos 11 fotogramas por segundo) y queda un parpadeo; más allá está sin comprobar. Solo se ha probado en un equipo (ver [Equipo de prueba](#equipo-de-prueba)).
+A 5 de diciembre de 2026: el juego arranca con sonido, pasa la selección de idioma, la intro, el título y el menú, deja crear una partida nueva (test de personalidad, elección de personaje y compañero, apodo), muestra la primera escena de la historia y entra en la primera mazmorra. Ahí va a 60 fotogramas por segundo, pero las sombras parpadean a ratos; más allá está sin comprobar. Solo se ha probado en un equipo (ver [Equipo de prueba](#equipo-de-prueba)).
 
-*English: an early, experimental attempt at a native PC port of PMD: Rescue Team DX by static recompilation, built on the OpenSmash-Ultimate platform. It boots, plays the intro, starts a new game and reaches the first dungeon, where it is slow (about 11 frames a second) and still flickers. Tested on one machine only.*
+*English: an early, experimental attempt at a native PC port of PMD: Rescue Team DX by static recompilation, built on the OpenSmash-Ultimate platform. It boots, plays the intro, starts a new game and reaches the first dungeon, at 60 frames a second, with shadows that still flicker now and then. Tested on one machine only.*
 
 > [!IMPORTANT]
 > **Este repositorio no contiene el juego.** No incluye archivos del juego, claves, firmware, partidas guardadas ni código generado a partir del juego, y nunca los incluirá. Necesitas tu propia copia, volcada de tu propia consola.
@@ -33,9 +33,9 @@ Con el juego en su versión 1.0.2 (motor Unity 2018.3 con IL2CPP):
 | Generar el C de los tres módulos (`recomp.py all --generate-only`) | Funciona: 884 MB de C |
 | Compilar y enlazar (326 archivos de C, 428 objetos) | Funciona: ejecutable de 197 MB |
 | Aplicar la actualización 1.0.2 sobre los datos de la versión 1.0.0 (`tools/update.py`) | Funciona: 134.506 de 134.506 bloques verificados |
-| Arrancar | Funciona: el juego inicia, monta sus datos y su partida guardada, suena y avanza sin detenerse; a unos 55 fotogramas por segundo en los menús y la intro, a unos 11 en la primera mazmorra |
+| Arrancar | Funciona: el juego inicia, monta sus datos y su partida guardada, suena y avanza sin detenerse; a 55-60 fotogramas por segundo, también en la primera mazmorra |
 | Partida nueva | Funciona hasta la primera mazmorra: test de personalidad, elección de personaje y compañero, apodo (se acepta y se guarda), primera escena |
-| Imagen | Se dibujan la selección de idioma, la intro en 3D, la pantalla de título, el menú principal, el test de personalidad, la elección de personaje y compañero, el teclado de apodos, la primera escena de la historia y la primera mazmorra (lenta: ver fallos conocidos). El resto del juego está sin comprobar. La primera vez que se abre, compila los programas de sombreado del juego antes de la primera pantalla (alrededor de un minuto; el título de la ventana dice cuántos faltan) |
+| Imagen | Se dibujan la selección de idioma, la intro en 3D, la pantalla de título, el menú principal, el test de personalidad, la elección de personaje y compañero, el teclado de apodos, la primera escena de la historia y la primera mazmorra (a 60 fotogramas por segundo; ver fallos conocidos). El resto del juego está sin comprobar. La primera vez que se abre, compila los programas de sombreado del juego antes de la primera pantalla (alrededor de un minuto; el título de la ventana dice cuántos faltan) |
 
 ## Equipo de prueba
 
@@ -55,13 +55,11 @@ En otro equipo, otra gráfica u otro sistema no se ha probado nada: lo que funci
 
 ## Fallos conocidos
 
-- **Rendimiento en mazmorra:** unos 11 fotogramas por segundo en la primera mazmorra (unos 1.000 dibujos por fotograma, cerca de 90 µs cada uno). Sin investigar todavía.
-- **Parpadeo residual:** en la mazmorra, un fotograma de cada seis cambia ligeramente y vuelve (antes del arreglo de sincronía por fotograma era un 30 % de la imagen; ahora cerca de un 5 %).
+- **Sombras que parpadean:** en la mazmorra, de vez en cuando falta parte de las sombras del terreno durante un fotograma. El juego emite los mismos dibujos; la causa está sin encontrar.
 - **Primer arranque:** además de la compilación inicial, una pausa de unos 20 s por un único programa.
 
 ## Qué falta
 
-- **Rendimiento:** lo primero. La mazmorra tiene que ir a su velocidad antes de poder llamarlo jugable.
 - **Gráficos:** el traductor de gráficos se escribió para otro juego y Unity usa caminos que aquel no ejercita. Están resueltos los que han ido apareciendo hasta la primera mazmorra (superficies multimuestra, recorte de la imagen presentada, vértice base, copias desde memoria, constantes de media precisión, «quads», varias instrucciones de shader); queda comprobar el resto del juego, pantalla por pantalla.
 - **Comodidad:** pantalla completa y más resolución que la de la consola, una tecla para acelerar el juego, nombre propio para el ejecutable.
 - **Generalizar:** separar lo específico de cada juego para que la plataforma sirva a otros.
@@ -84,6 +82,8 @@ En otro equipo, otra gráfica u otro sistema no se ha probado nada: lo que funci
 - `runtime/gpu_d3d11.c`: ayudas de depuración: `SSBU_HLSL_OVERRIDE=<carpeta>` compila un programa desde un `.hlsl` editado (para sacar valores intermedios por pantalla), `SSBU_CAPTURE_SURFACES=<ancho>x<alto>` y `SSBU_CAPTURE_SURFACES_FROM=<segundos>` limitan el volcado de superficies.
 - `runtime/gpu_d3d11.c`, `runtime/gpu_shader.c`: la primitiva «quads» (dos triángulos por cuadrilátero) y las instrucciones `TXQ` (tamaño de una textura), `TLDS` sobre una textura multimuestra y `LEA`. Con ellas el juego hace su propia copia de la escena para el fondo desenfocado de algunas pantallas; sin ellas mostraba ruido.
 - `runtime/gpu_queue.c`, `runtime/ipc_vi.c`: el primer envío de un fotograma espera a que el anterior haya terminado de dibujarse. Unity reutiliza por turnos la memoria de sus constantes y vértices; con la cola de GPU atrasada, un fotograma se dibujaba con los datos del siguiente (sombras y fondo que saltaban al mover la cámara). `SSBU_GPU_FRAME_SYNC=0` lo desactiva.
+- `runtime/gpu_d3d11.c`: los flujos de vértices se guardan en la GPU por dirección y tamaño y se reutilizan entre dibujos y entre fotogramas mientras sus bytes no cambien. Unity dibuja cada malla varias veces por fotograma desde búferes de cientos de KB; antes cada dibujo volvía a subir el suyo: 182 MB por fotograma en la primera mazmorra (15 fotogramas por segundo), ahora unos 22 MB (60). `SSBU_STREAM_CACHE=0` lo desactiva.
+- `runtime/kernel.c`: `GetThreadContext3` ya no escribe justo debajo del puntero de pila del hilo pausado (pisaba las variables locales de la función en curso en cada recolección de basura), sino mucho más abajo.
 - `runtime/hle_offline.c`: el objeto del filtro de palabras recibe la tabla virtual del SDK; el juego lo destruye a través de ella y se cerraba al confirmar un apodo.
 - `runtime/hle_offline.c`: el filtro de palabras de la consola (`nn::ngc::ProfanityFilter`) con la firma que usa este juego.
 - `tools/dev/shader_op_overlaps.py`: comprueba que ningún patrón de instrucción de shader pisa a otro. `SSBU_GFX_LOG_TARGET=<ancho>x<alto>` registra los dibujos sobre un destino de ese tamaño.

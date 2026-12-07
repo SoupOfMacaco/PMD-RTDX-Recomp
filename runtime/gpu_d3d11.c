@@ -3638,6 +3638,8 @@ static Shader *find_shader_ex(u64 g, int stage, u32 vs_outputs, const CbBinding 
  * making overlaps; the optional alpha-test variant is not waited for (the plain one draws
  * meanwhile). A program not in the cache is not waited for: that would be a full compile. */
 static u64 frame_no;          /* frames presented so far (Surface.first_frame) */
+static u32 shadow_draws; static u64 shadow_indices;   /* (a test: draws into 1024x512 targets this frame, and their vertices) */
+static u64 indexed_count_of(const u32 *regs);
 static u64 frame_waited_ms;   /* what this frame's draws have waited for their programs (wait_cached_shader's budget) */
 static void wait_cached_shader(Shader *s, int stage, int fresh_target) {
     if (!s || s->state != 0) return;   /* (ready or failed: nothing to wait for) */
@@ -3850,7 +3852,98 @@ static int untouched_since(u64 batch, u64 since, u64 g, u64 size) {
 /* Guest GPU memory [va, va + size) uploaded for a stage's slot: straight from guest memory into
  * a ring chunk when it fits one (else through a copy). */
 static ID3D11ShaderResourceView *upload_raw(int stage, u32 slot, const void *data, u32 size);
+
+/* PMD port: vertex streams kept on the GPU by where they are and how long. The reuse below is one upload a slot,
+ * of at most REUSE_MAX bytes: enough for a game whose draws each bring their own small streams. Unity draws a
+ * mesh several times a frame (depth, shadow, colour, outline) between draws of other meshes, from buffers of
+ * hundreds of KB, the same ones every frame: every draw uploaded its stream again - 182 MB a frame in the
+ * first dungeon (1,000 draws), 11 frames a second with the GPU thread four fifths in these copies.
+ * Here a stream is uploaded once into a buffer of its own; a later draw from the same bytes uses it. Within a
+ * submission "the same bytes" is known as for the reuse below (untouched_since); in a later one the guest's
+ * bytes are compared with the copy kept. SSBU_STREAM_CACHE=0: off. */
+#define STREAMS_SETS 256
+#define STREAMS_WAYS 4
+#define STREAMS_MIN 2048
+#define STREAMS_MAX (16u << 20)
+typedef struct KeptStream {
+    u64 va; u32 size, cap; ID3D11Buffer *buf; ID3D11ShaderResourceView *srv; u8 *copy;
+    u64 batch, seq, used;
+} KeptStream;
+static KeptStream kept_streams[STREAMS_SETS][STREAMS_WAYS];
+static u64 kept_stream_clock;
+u64 gfx_stat_streams_reused, gfx_stat_streams_compared, gfx_stat_streams_uploaded;
+
+static ID3D11ShaderResourceView *kept_stream(u64 va, u32 size) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("SSBU_STREAM_CACHE"); on = !(e && *e == '0'); }
+    if (!on || size < STREAMS_MIN || size > STREAMS_MAX) return NULL;
+    u64 g = gpu_va_contig(va, size);
+    if (!g) return NULL;
+    const u8 *src = P(const u8, g);
+    KeptStream *set = kept_streams[((va >> 6) ^ (va >> 14) ^ size) % STREAMS_SETS], *e = NULL, *old = &set[0];
+    for (u32 i = 0; i < STREAMS_WAYS; i++) {
+        if (set[i].srv && set[i].va == va && set[i].size == size) { e = &set[i]; break; }
+        if (set[i].used < old->used) old = &set[i];
+    }
+    if (e) {
+        e->used = ++kept_stream_clock;
+        if (untouched_since(e->batch, e->seq, g, size)) { gfx_stat_streams_reused++; return e->srv; }
+        gfx_stat_streams_compared += size;
+        if (!memcmp(src, e->copy, size)) {
+            e->batch = gpu_stat_batches;
+            e->seq = wrote_seq;
+            gfx_stat_streams_reused++;
+            return e->srv;
+        }
+    } else e = old;
+    u32 padded = (size + 15) & ~15u;
+    if (e->cap < padded) {
+        if (e->srv) bury(e->srv);   /* (it may be bound) */
+        if (e->buf) bury(e->buf);
+        free(e->copy);
+        *e = (KeptStream){0};
+        u32 cap = 4096;
+        while (cap < padded) cap *= 2;
+        D3D11_BUFFER_DESC bd = {cap, D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE,
+                                D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0};
+        if (FAILED(ID3D11Device_CreateBuffer(dev, &bd, NULL, &e->buf))) { e->buf = NULL; return NULL; }
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd = {DXGI_FORMAT_R32_TYPELESS, D3D11_SRV_DIMENSION_BUFFEREX};
+        sd.BufferEx.FirstElement = 0;
+        sd.BufferEx.NumElements = cap / 4;
+        sd.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+        if (FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)e->buf, &sd, &e->srv))) {
+            ID3D11Buffer_Release(e->buf);
+            *e = (KeptStream){0};
+            return NULL;
+        }
+        if (!(e->copy = malloc(cap))) {
+            ID3D11ShaderResourceView_Release(e->srv);
+            ID3D11Buffer_Release(e->buf);
+            *e = (KeptStream){0};
+            return NULL;
+        }
+        e->cap = cap;
+    }
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (FAILED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)e->buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { e->va = 0; e->size = 0; return NULL; }
+    memcpy(e->copy, src, size);   /* (the copy first: what was uploaded is what is compared with) */
+    memcpy(m.pData, e->copy, size);
+    if (padded > size) memset((u8 *)m.pData + size, 0, padded - size);
+    ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)e->buf, 0);
+    e->va = va; e->size = size;
+    e->batch = gpu_stat_batches; e->seq = wrote_seq;
+    e->used = ++kept_stream_clock;
+    gfx_stat_streams_uploaded++;
+    gfx_stat_upload_bytes += padded;
+    gfx_stat_upload_kind[1] += padded;
+    return e->srv;
+}
+
 static ID3D11ShaderResourceView *upload_gpu(int stage, u32 slot, u64 va, u32 size) {
+    if (stage == SHADER_VERTEX && slot >= 18 && slot < 96) {
+        ID3D11ShaderResourceView *k = kept_stream(va, size);
+        if (k) return k;
+    }
     u32 padded = (size + 15) & ~15u;
     if (!padded) padded = 16;
     LastUpload *lu = &last_upload[stage][slot];
@@ -5843,6 +5936,7 @@ static void standins_back(Surface *const rts[8], Standin *const standin[8]) {
     }
 }
 
+static u64 indexed_count_of(const u32 *regs) { return regs[M_DRAW_INDEX_COUNT] ? regs[M_DRAW_INDEX_COUNT] : regs[M_VERTEX_ARRAY_COUNT]; }
 void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
     if (!enter()) return;
     kept_flush();
@@ -5962,6 +6056,7 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
             fprintf(stderr, "[draw] -- a %dx%d target is drawn into (frame %llu): logging the rest of this frame\n", tw, th, (unsigned long long)frame_no);
         }
     }
+    if (rt_w == 1024 && rt_h == 512) { shadow_draws++; shadow_indices += indexed_count_of(regs); }   /* (SSBU_LOG_SHADOW, at the present) */
     for (u32 i = 0; i < 8; i++) if (rts[i] && !rts[i]->first_frame) rts[i]->first_frame = frame_no + 1;
     if (zsf && !zsf->first_frame) zsf->first_frame = frame_no + 1;
     /* targets of different sizes: the bigger colour ones drawn through stand-ins (see mixed_targets) */
@@ -7482,6 +7577,13 @@ void d3d11_present(u64 guest, u32 width, u32 height) {
     ID3D11DeviceContext_OMSetBlendState(ctx, NULL, NULL, 0xFFFFFFFF);
     ID3D11DeviceContext_OMSetDepthStencilState(ctx, NULL, 0);
     ID3D11ShaderResourceView *none = NULL;
+    {   /* SSBU_LOG_SHADOW (a test): a line when a frame's draws into 1024x512 targets differ from the frame before's */
+        static int on = -1; static u32 was_d; static u64 was_i;
+        if (on < 0) on = getenv("SSBU_LOG_SHADOW") != NULL;
+        if (on && (shadow_draws != was_d || shadow_indices != was_i))
+            fprintf(stderr, "[shadow] frame %llu: %u draws, %llu vertices (before: %u, %llu)\n", (unsigned long long)frame_no, shadow_draws, (unsigned long long)shadow_indices, was_d, (unsigned long long)was_i);
+        was_d = shadow_draws; was_i = shadow_indices; shadow_draws = 0; shadow_indices = 0;
+    }
     window_draws = 0;
     frame_no++;
     frame_waited_ms = 0;
