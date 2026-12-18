@@ -405,6 +405,12 @@ static Surface *target_surface(const u32 *regs, u64 guest, u32 width, u32 height
     if ((width >> msx) == 0 || (height >> msy) == 0) msx = msy = 0;
     Surface *s = surface(guest, width >> msx, height >> msy, format, depth);
     if (s) { s->msx = msx; s->msy = msy; }
+    if (width <= 64 && height <= 8 && getenv("SSBU_LOG_TINY_TARGETS")) {   /* (a test) */
+        static u32 told;
+        if (told++ < 60) fprintf(stderr, "[gfx] tiny target %ux%u at %#llx format %#x: samples mode %#x, viewport scale bits %#x %#x, scissor %#x %#x\n", width, height,
+                                 (unsigned long long)guest, format, regs[M_ANTI_ALIAS_SAMPLES_MODE], regs[M_VIEWPORT_SCALE(0)], regs[M_VIEWPORT_SCALE(0) + 1],
+                                 regs[M_SCISSOR(0) + 1], regs[M_SCISSOR(0) + 2]);
+    }
     return s;
 }
 
@@ -3821,7 +3827,7 @@ u64 gfx_stat_reused, gfx_stat_reuse_compared;
  * gfx_resident_written/flush and gfx_guest_wrote.) */
 #define WROTE_LOG 1024
 static int live_untouched_off;   /* (SSBU_LIVE's UNTOUCHED=0, a test: untouched_since never says yes) */
-static int live_press_ms = 250;
+static int live_press_ms = 250, live_drawlog, live_drawlog_done;
 extern u64 gpu_stat_batches;  /* (gpu.c: submissions so far) */
 typedef struct Wrote { u64 lo, hi; } Wrote;
 static Wrote wrote_log[WROTE_LOG];
@@ -3897,7 +3903,8 @@ static void live_read(void) {
         else if (sscanf(line, "QCAPTURE=%d", &v) == 1) live_qcapture = v;
         else if (sscanf(line, "SHOT=%d", &v) == 1) live_shot = v;
         else if (sscanf(line, "UNTOUCHED=%d", &v) == 1) live_untouched_off = !v;
-        else if (sscanf(line, "PRESSMS=%d", &v) == 1) live_press_ms = v;   /* how long a PRESS is held (250); before it in the file */
+        else if (sscanf(line, "DRAWLOG=%d", &v) == 1) live_drawlog = v;
+        else if (sscanf(line, "PRESSMS=%d", &v) == 1) live_press_ms = v;  /* how long a PRESS is held (250); before it in the file */
         else if (sscanf(line, "HOLD=%d", &v) == 1) live_hold = v;   /* 1: a picture is shown only between the game's frames (see d3d11_present) */
         else if (sscanf(line, "FRAMES=%d", &v) == 1) live_frames = v;   /* a new number: the next SSBU_CAPTURE_MAX pictures shown, one after the other, to <SSBU_CAPTURE>/p<n> */
         else if (sscanf(line, "PRESS=%d:%15[A-Z]", &v, name) == 2 && v != live_press) {
@@ -5826,7 +5833,22 @@ static void bind_resources(const u32 *regs, const CbBinding cb[STAGES][18], int 
             TextureDesc d;
             int ok = tic_decode(tic, &d);
             int rt = 0;
-            for (u32 i = 0; i < nsurfaces && !rt; i++) rt = surfaces[i].tex && surfaces[i].guest == gpu_va_to_guest(d.address);
+            for (u32 i = 0; i < nsurfaces; i++)
+                if (surfaces[i].tex && surfaces[i].guest == gpu_va_to_guest(d.address)) {
+                    rt = 1;
+                    if (d.width * d.height <= 4096)   /* (a small one: what is there) */
+                        fprintf(stderr, "[draw]     surface there: %ux%u format %#x depth %d srv %d used %llu\n", surfaces[i].width, surfaces[i].height,
+                                surfaces[i].format, surfaces[i].depth, surfaces[i].srv != NULL, (unsigned long long)surfaces[i].used);
+                }
+            if (d.width * d.height <= 64 && ok) {   /* (a tiny one: the guest's bytes) */
+                u32 px[64] = {0};
+                read_gpu(d.address, d.width * d.height * 4 > sizeof px ? sizeof px : d.width * d.height * 4, px);
+                for (u32 y = 0; y < d.height && y < 8; y++) {
+                    fprintf(stderr, "[draw]     memory row %u:", y);
+                    for (u32 x = 0; x < d.width && x < 8; x++) fprintf(stderr, " %08x", px[y * d.width + x]);
+                    fprintf(stderr, "\n");
+                }
+            }
             fprintf(stderr, "[draw]   %s tex%u: cb%u+%#x handle %#x -> tic %u tsc %u: fmt %#x %ux%u type %u layout %u va %#llx guest %#llx swz %#x srgb %u "
                             "wrap %u/%u filter %#x %s%s%s\n",
                     stage == SHADER_VERTEX ? "vs" : "ps", k, tex_cb, s->info.tex[k].handle_offset, handle, tic_index, tsc_index,
@@ -6811,7 +6833,7 @@ static void capture_surfaces(const char *dir, int frame) {
     if (from && rt_now_ns() < (u64)(atof(from) * 1e9)) return;
     u32 only_w = 0, only_h = 0, also_w = 0, also_h = 0;   /* (<w>x<h>, or two sizes: <w>x<h>,<w>x<h>) */
     sscanf(getenv("SSBU_CAPTURE_SURFACES"), "%ux%u,%ux%u", &only_w, &only_h, &also_w, &also_h);
-    if (!only_h) capture_textures(dir, frame);
+    if (!only_h || getenv("SSBU_CAPTURE_TEX_SIZE")) capture_textures(dir, frame);
     for (u32 i = 0; i < nsurfaces; i++) {
         Surface *s = &surfaces[i];
         if (!s->tex || !s->srv) continue;
@@ -7508,7 +7530,17 @@ void d3d11_blit2d(const u32 *regs) {
     for (u32 i = 0; i < nsurfaces; i++)
         if (surfaces[i].tex && !surfaces[i].depth && surfaces[i].guest == dst_g && (surfaces[i].msx || surfaces[i].msy)
             && surfaces[i].width << surfaces[i].msx == regs[0x86] && surfaces[i].height << surfaces[i].msy == regs[0x87]) dst = &surfaces[i];
-    if (!dst) dst = surface(dst_g, regs[0x86], regs[0x87], regs[0x80], 0);
+    /* PMD port: a block-linear destination narrower than one block of its layout (64 bytes: 16 pixels of four
+     * bytes) is given with its width rounded up to the block's - 16 for a texture of 8 - and the copy's own
+     * rectangle says how wide the texture is. Unity fills its small tables this way (8x5: the colours of a
+     * dungeon's objects by how lit they are); as a 16-wide surface only the left half was written, and the
+     * programs, which read it over its whole width, found black for every lit face: a cave's rocks, plants
+     * and grass drawn black. So: such a copy, from the destination's corner, makes the surface the
+     * rectangle's width. */
+    u32 dst_w = regs[0x86];
+    if (!(regs[0x81] & 1) && regs[0x22C] == 0 && regs[0x22D] == 0 && regs[0x22E] && regs[0x22E] < dst_w && ((regs[0x22E] + 15) & ~15u) == dst_w && dst_w <= 64)
+        dst_w = regs[0x22E];
+    if (!dst) dst = surface(dst_g, dst_w, regs[0x87], regs[0x80], 0);
     if (draw_logging)
         fprintf(stderr, "[draw] 2D blit %#llx (%ux%u fmt %#x, %s) -> %#llx (%ux%u fmt %#x): dst rect %u,%u %ux%u\n", src_g, regs[0x92],
                 regs[0x93], regs[0x8C], src ? "on the host" : "in memory", dst_g, regs[0x86], regs[0x87], regs[0x80], regs[0x22C],
@@ -7524,6 +7556,14 @@ void d3d11_blit2d(const u32 *regs) {
                     (unsigned long long)frame_no, src_g, regs[0x92], regs[0x93], regs[0x8C], src ? "on the host" : "in memory", dst_g, regs[0x86], regs[0x87],
                     regs[0x80], regs[0x22C], regs[0x22D], regs[0x22E], regs[0x22F]);
         }
+    }
+    if (regs[0x86] <= 64 && regs[0x87] <= 8 && getenv("SSBU_LOG_TINY_TARGETS")) {   /* (a test) */
+        static u32 told;
+        if (told++ < 40)
+            fprintf(stderr, "[gfx] tiny 2D copy: %#llx %ux%u fmt %#x %s (layout %#x) -> %#llx %ux%u fmt %#x (layout %#x, 0x81..85: %#x %#x %#x %#x %#x), dst rect %u,%u %ux%u, "
+                            "step %#x.%08x %#x.%08x start %#x.%08x %#x.%08x control %#x\n", src_g, regs[0x92], regs[0x93], regs[0x8C], src ? "on the host" : "in memory", regs[0x8D],
+                    dst_g, regs[0x86], regs[0x87], regs[0x80], regs[0x81], regs[0x81], regs[0x82], regs[0x83], regs[0x84], regs[0x85], regs[0x22C], regs[0x22D], regs[0x22E], regs[0x22F],
+                    regs[0x231], regs[0x230], regs[0x233], regs[0x232], regs[0x235], regs[0x234], regs[0x237], regs[0x236], regs[0x223]);
     }
     if (!dst) { leave(); return; }
     Surface mem;                         /* (a source in guest memory: read into a texture for this copy) */
@@ -7792,6 +7832,13 @@ void d3d11_present(u64 guest, u32 width, u32 height) {
         fprintf(stderr, "[draw] -- frame presented from %#llx\n", guest);
         const char *n = getenv("SSBU_GFX_LOG_FRAMES");   /* how many frames to log (1; F4: 2) */
         if (++frames_logged >= (n ? atoi(n) : frames_to_log ? frames_to_log : 1)) { draw_logging = 0; logged = 1; frames_to_log = 0; }
+    }
+    else if (live_drawlog != live_drawlog_done) {   /* (SSBU_LIVE's DRAWLOG=<a new number>: the next frame's draws logged) */
+        live_drawlog_done = live_drawlog;
+        draw_logging = 1;
+        frames_logged = 0;
+        frames_to_log = 4;   /* (presents: with low_latency several fall inside one frame of the game) */
+        fprintf(stderr, "[draw] -- frame start (live %d)\n", live_drawlog);
     }
     else if (gfx_debug() & 16) {   /* SSBU_GFX_LOG_AT: the seconds to log a frame at (comma-separated; 10) */
         static double at[16];
@@ -8178,6 +8225,11 @@ static void capture_textures(const char *dir, int frame) {
         D3D11_TEXTURE2D_DESC src;
         ID3D11Texture2D_GetDesc(t->tex, &src);
         if (src.ArraySize != 1 || (src.MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE)) continue;
+        {   /* SSBU_CAPTURE_TEX_SIZE=<w>x<h>[,<w>x<h>]: just the textures of those sizes */
+            const char *sz = getenv("SSBU_CAPTURE_TEX_SIZE");
+            u32 w1 = 0, h1 = 0, w2 = 0, h2 = 0;
+            if (sz && sscanf(sz, "%ux%u,%ux%u", &w1, &h1, &w2, &h2) >= 2 && !((src.Width == w1 && src.Height == h1) || (src.Width == w2 && src.Height == h2))) continue;
+        }
         /* a plain 2D view of level 0, whatever view the shaders use */
         D3D11_SHADER_RESOURCE_VIEW_DESC vd;
         ID3D11ShaderResourceView_GetDesc(t->srv, &vd);
