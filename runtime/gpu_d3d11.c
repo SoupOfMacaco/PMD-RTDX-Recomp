@@ -3939,6 +3939,12 @@ static KeptStream kept_streams[STREAMS_SETS][STREAMS_WAYS];
 static u64 kept_stream_clock;
 u64 gfx_stat_streams_reused, gfx_stat_streams_compared, gfx_stat_streams_uploaded;
 
+/* (SSBU_STREAM_PIECES=0, a test: a changed stream is uploaded whole, into a dynamic buffer, as before) */
+static int streams_pieces(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("SSBU_STREAM_PIECES"); on = !(e && *e == '0'); }
+    return on;
+}
 static ID3D11ShaderResourceView *kept_stream(u64 va, u32 size) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("SSBU_STREAM_CACHE"); on = !(e && *e == '0'); }
@@ -3969,7 +3975,8 @@ static ID3D11ShaderResourceView *kept_stream(u64 va, u32 size) {
          * score of draws a frame, each after a few hundred new bytes - uploaded whole each time, 23 MB a frame and
          * 44 frames a second in a room of the second dungeon. Only the pieces that changed are sent. */
         u32 lo = size, hi = 0;
-        for (u32 o = 0; o < size; o += STREAMS_PIECE) {
+        if (!streams_pieces()) { if (memcmp(src, e->copy, size)) { lo = 0; hi = size; } }
+        else for (u32 o = 0; o < size; o += STREAMS_PIECE) {
             u32 n = size - o < STREAMS_PIECE ? size - o : STREAMS_PIECE;
             if (memcmp(src + o, e->copy + o, n)) { if (lo == size) lo = o; hi = o + n; }
         }
@@ -3981,6 +3988,7 @@ static ID3D11ShaderResourceView *kept_stream(u64 va, u32 size) {
         }
         if (streamlog_frame == gfx_stat_presented)
             fprintf(stderr, "[streams] changed %#llx + %#x: pieces %#x..%#x\n", (unsigned long long)va, size, lo, hi);
+        if (!streams_pieces()) goto whole;
         hi = (hi + 15) & ~15u;   /* (lo is a multiple of 4 KB; the copy has room and zeros to the padded size) */
         memcpy(e->copy + lo, src + lo, (hi < size ? hi : size) - lo);
         D3D11_BOX box = {lo, 0, 0, hi, 1, 1};
@@ -3996,7 +4004,9 @@ static ID3D11ShaderResourceView *kept_stream(u64 va, u32 size) {
             fprintf(stderr, "[streams] new %#llx + %#x (in place of %#llx + %#x, used %llu uploads ago)\n", (unsigned long long)va, size,
                     (unsigned long long)e->va, e->size, (unsigned long long)(kept_stream_clock - e->used));
     }
-    u32 padded = (size + 15) & ~15u;
+    u32 padded;
+whole:
+    padded = (size + 15) & ~15u;
     if (e->cap < padded) {
         if (e->srv) bury(e->srv);   /* (it may be bound) */
         if (e->buf) bury(e->buf);
@@ -4006,6 +4016,7 @@ static ID3D11ShaderResourceView *kept_stream(u64 va, u32 size) {
         while (cap < padded) cap *= 2;
         D3D11_BUFFER_DESC bd = {cap, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0,   /* (default: updated in part) */
                                 D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0};
+        if (!streams_pieces()) { bd.Usage = D3D11_USAGE_DYNAMIC; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE; }
         if (FAILED(ID3D11Device_CreateBuffer(dev, &bd, NULL, &e->buf))) { e->buf = NULL; return NULL; }
         D3D11_SHADER_RESOURCE_VIEW_DESC sd = {DXGI_FORMAT_R32_TYPELESS, D3D11_SRV_DIMENSION_BUFFEREX};
         sd.BufferEx.FirstElement = 0;
@@ -4026,8 +4037,15 @@ static ID3D11ShaderResourceView *kept_stream(u64 va, u32 size) {
     }
     memcpy(e->copy, src, size);   /* (the copy first: what was uploaded is what is compared with) */
     if (padded > size) memset(e->copy + size, 0, padded - size);
-    D3D11_BOX whole = {0, 0, 0, padded, 1, 1};
-    ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)e->buf, 0, &whole, e->copy, 0, 0);
+    if (!streams_pieces()) {
+        D3D11_MAPPED_SUBRESOURCE m;
+        if (FAILED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)e->buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { e->va = 0; e->size = 0; return NULL; }
+        memcpy(m.pData, e->copy, padded);
+        ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)e->buf, 0);
+    } else {
+        D3D11_BOX all = {0, 0, 0, padded, 1, 1};
+        ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)e->buf, 0, &all, e->copy, 0, 0);
+    }
     e->va = va; e->size = size;
     e->batch = gpu_stat_batches; e->seq = wrote_seq;
     e->used = ++kept_stream_clock;
