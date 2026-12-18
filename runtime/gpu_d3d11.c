@@ -3821,6 +3821,7 @@ u64 gfx_stat_reused, gfx_stat_reuse_compared;
  * gfx_resident_written/flush and gfx_guest_wrote.) */
 #define WROTE_LOG 1024
 static int live_untouched_off;   /* (SSBU_LIVE's UNTOUCHED=0, a test: untouched_since never says yes) */
+static int live_press_ms = 250;
 extern u64 gpu_stat_batches;  /* (gpu.c: submissions so far) */
 typedef struct Wrote { u64 lo, hi; } Wrote;
 static Wrote wrote_log[WROTE_LOG];
@@ -3884,9 +3885,9 @@ static void live_read(void) {
     if (!path) return;
     WIN32_FILE_ATTRIBUTE_DATA fa;
     if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fa) || !CompareFileTime(&fa.ftLastWriteTime, &seen)) return;
-    seen = fa.ftLastWriteTime;
     FILE *f = fopen(path, "r");
-    if (!f) return;
+    if (!f) return;   /* (being written: read at the next call, so not marked as seen) */
+    seen = fa.ftLastWriteTime;
     char line[128];
     while (fgets(line, sizeof line, f)) {
         int v; char name[16];
@@ -3896,13 +3897,14 @@ static void live_read(void) {
         else if (sscanf(line, "QCAPTURE=%d", &v) == 1) live_qcapture = v;
         else if (sscanf(line, "SHOT=%d", &v) == 1) live_shot = v;
         else if (sscanf(line, "UNTOUCHED=%d", &v) == 1) live_untouched_off = !v;
+        else if (sscanf(line, "PRESSMS=%d", &v) == 1) live_press_ms = v;   /* how long a PRESS is held (250); before it in the file */
         else if (sscanf(line, "HOLD=%d", &v) == 1) live_hold = v;   /* 1: a picture is shown only between the game's frames (see d3d11_present) */
         else if (sscanf(line, "FRAMES=%d", &v) == 1) live_frames = v;   /* a new number: the next SSBU_CAPTURE_MAX pictures shown, one after the other, to <SSBU_CAPTURE>/p<n> */
         else if (sscanf(line, "PRESS=%d:%15[A-Z]", &v, name) == 2 && v != live_press) {
             static const char *const B[] = {"A", "B", "X", "Y", "LSTICK", "RSTICK", "L", "R", "ZL", "ZR", "PLUS", "MINUS", "LEFT", "UP", "RIGHT", "DOWN"};
             live_press = v;
             for (int b = 0; b < 16; b++)
-                if (!strcmp(name, B[b])) { live_buttons = 1ull << b; live_buttons_until = rt_now_ns() + 250000000ull; }
+                if (!strcmp(name, B[b])) { live_buttons = 1ull << b; live_buttons_until = rt_now_ns() + (u64)live_press_ms * 1000000ull; }
         }
     }
     fclose(f);
