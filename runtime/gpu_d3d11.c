@@ -3882,6 +3882,7 @@ static ID3D11ShaderResourceView *upload_raw(int stage, u32 slot, const void *dat
  *   SHOT=<n>       a new number: the next picture shown is saved as <SSBU_CAPTURE>/shot_<n>.bmp
  *   PRESS=<n>:<button>   a new number: that button (hle_hid.c's names) is held for a quarter second */
 static int live_hold = -1;
+static int live_streamlog, live_streamlog_seen; static u64 streamlog_frame;   /* (SSBU_LIVE's STREAMLOG=<new number>: the next frame's vertex stream uploads to the log) */
 static int live_reuse = -1, live_kept = -1, live_streams = -1, live_qcapture, live_shot, live_shot_done, live_press, live_frames, live_frames_done, live_frames_left;
 static volatile u64 live_buttons, live_buttons_until;
 u64 gfx_live_buttons(void) { return rt_now_ns() < live_buttons_until ? live_buttons : 0; }
@@ -3905,6 +3906,7 @@ static void live_read(void) {
         else if (sscanf(line, "UNTOUCHED=%d", &v) == 1) live_untouched_off = !v;
         else if (sscanf(line, "DRAWLOG=%d", &v) == 1) live_drawlog = v;
         else if (sscanf(line, "PRESSMS=%d", &v) == 1) live_press_ms = v;  /* how long a PRESS is held (250); before it in the file */
+        else if (sscanf(line, "STREAMLOG=%d", &v) == 1) live_streamlog = v;
         else if (sscanf(line, "HOLD=%d", &v) == 1) live_hold = v;   /* 1: a picture is shown only between the game's frames (see d3d11_present) */
         else if (sscanf(line, "FRAMES=%d", &v) == 1) live_frames = v;   /* a new number: the next SSBU_CAPTURE_MAX pictures shown, one after the other, to <SSBU_CAPTURE>/p<n> */
         else if (sscanf(line, "PRESS=%d:%15[A-Z]", &v, name) == 2 && v != live_press) {
@@ -3921,6 +3923,7 @@ static void live_read(void) {
 #define STREAMS_SETS 256
 #define STREAMS_WAYS 4
 #define STREAMS_MIN 2048
+#define STREAMS_PIECE 4096
 #define STREAMS_MAX (16u << 20)
 typedef struct KeptStream {
     u64 va; u32 size, cap; ID3D11Buffer *buf; ID3D11ShaderResourceView *srv; u8 *copy;
@@ -3956,13 +3959,37 @@ static ID3D11ShaderResourceView *kept_stream(u64 va, u32 size) {
             } else { gfx_stat_streams_reused++; return e->srv; }
         }
         gfx_stat_streams_compared += size;
-        if (!memcmp(src, e->copy, size)) {
+        /* What changed, in 4 KB pieces: Unity's scratch buffer for the geometry it makes each frame is 1 MB, used by a
+         * score of draws a frame, each after a few hundred new bytes - uploaded whole each time, 23 MB a frame and
+         * 44 frames a second in a room of the second dungeon. Only the pieces that changed are sent. */
+        u32 lo = size, hi = 0;
+        for (u32 o = 0; o < size; o += STREAMS_PIECE) {
+            u32 n = size - o < STREAMS_PIECE ? size - o : STREAMS_PIECE;
+            if (memcmp(src + o, e->copy + o, n)) { if (lo == size) lo = o; hi = o + n; }
+        }
+        if (lo == size) {
             e->batch = gpu_stat_batches;
             e->seq = wrote_seq;
             gfx_stat_streams_reused++;
             return e->srv;
         }
-    } else e = old;
+        if (streamlog_frame == gfx_stat_presented)
+            fprintf(stderr, "[streams] changed %#llx + %#x: pieces %#x..%#x\n", (unsigned long long)va, size, lo, hi);
+        hi = (hi + 15) & ~15u;   /* (lo is a multiple of 4 KB; the copy has room and zeros to the padded size) */
+        memcpy(e->copy + lo, src + lo, (hi < size ? hi : size) - lo);
+        D3D11_BOX box = {lo, 0, 0, hi, 1, 1};
+        ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)e->buf, 0, &box, e->copy + lo, 0, 0);
+        e->batch = gpu_stat_batches; e->seq = wrote_seq;
+        gfx_stat_streams_uploaded++;
+        gfx_stat_upload_bytes += hi - lo;
+        gfx_stat_upload_kind[1] += hi - lo;
+        return e->srv;
+    } else {
+        e = old;
+        if (streamlog_frame == gfx_stat_presented)
+            fprintf(stderr, "[streams] new %#llx + %#x (in place of %#llx + %#x, used %llu uploads ago)\n", (unsigned long long)va, size,
+                    (unsigned long long)e->va, e->size, (unsigned long long)(kept_stream_clock - e->used));
+    }
     u32 padded = (size + 15) & ~15u;
     if (e->cap < padded) {
         if (e->srv) bury(e->srv);   /* (it may be bound) */
@@ -3971,7 +3998,7 @@ static ID3D11ShaderResourceView *kept_stream(u64 va, u32 size) {
         *e = (KeptStream){0};
         u32 cap = 4096;
         while (cap < padded) cap *= 2;
-        D3D11_BUFFER_DESC bd = {cap, D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE,
+        D3D11_BUFFER_DESC bd = {cap, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0,   /* (default: updated in part) */
                                 D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0};
         if (FAILED(ID3D11Device_CreateBuffer(dev, &bd, NULL, &e->buf))) { e->buf = NULL; return NULL; }
         D3D11_SHADER_RESOURCE_VIEW_DESC sd = {DXGI_FORMAT_R32_TYPELESS, D3D11_SRV_DIMENSION_BUFFEREX};
@@ -3991,12 +4018,10 @@ static ID3D11ShaderResourceView *kept_stream(u64 va, u32 size) {
         }
         e->cap = cap;
     }
-    D3D11_MAPPED_SUBRESOURCE m;
-    if (FAILED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)e->buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { e->va = 0; e->size = 0; return NULL; }
     memcpy(e->copy, src, size);   /* (the copy first: what was uploaded is what is compared with) */
-    memcpy(m.pData, e->copy, size);
-    if (padded > size) memset((u8 *)m.pData + size, 0, padded - size);
-    ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)e->buf, 0);
+    if (padded > size) memset(e->copy + size, 0, padded - size);
+    D3D11_BOX whole = {0, 0, 0, padded, 1, 1};
+    ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)e->buf, 0, &whole, e->copy, 0, 0);
     e->va = va; e->size = size;
     e->batch = gpu_stat_batches; e->seq = wrote_seq;
     e->used = ++kept_stream_clock;
@@ -4008,8 +4033,10 @@ static ID3D11ShaderResourceView *kept_stream(u64 va, u32 size) {
 
 static ID3D11ShaderResourceView *upload_gpu(int stage, u32 slot, u64 va, u32 size) {
     if (stage == SHADER_VERTEX && slot >= 18 && slot < 96) {
+        if (live_streamlog != live_streamlog_seen) { live_streamlog_seen = live_streamlog; streamlog_frame = gfx_stat_presented + 1; }
         ID3D11ShaderResourceView *k = kept_stream(va, size);
         if (k) return k;
+        if (streamlog_frame == gfx_stat_presented) fprintf(stderr, "[streams] not kept %#llx + %#x\n", (unsigned long long)va, size);
     }
     u32 padded = (size + 15) & ~15u;
     if (!padded) padded = 16;
