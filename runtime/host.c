@@ -403,6 +403,9 @@ static int unwind(CONTEXT ctx, void **frames, int max) {
 static struct { u64 at; u8 *page; DWORD old; int armed; } hunt[HUNT_MAX];
 static int nhunt;
 static u64 hunt_until;
+static u32 hunt_len = 96;
+static __declspec(thread) u8 *hunt_was_at; static __declspec(thread) i32 hunt_was;
+u64 gfx_live_watch(void); u32 gfx_live_watch_len(void);   /* (gpu_d3d11.c: SSBU_LIVE's WATCH and WATCHLEN) */
 static volatile LONG hunt_logged;
 static __declspec(thread) u8 *hunt_rearm;
 static u64 hunt_seen[64];
@@ -426,6 +429,10 @@ static void hunt_scan(Cpu *c, const u64 args[8], void *ctx) {
     nhunt = 0;
     LONG n = InterlockedExchange(&hunt_nwanted, 0);
     if (n > HUNT_MAX) n = HUNT_MAX;
+    /* PMD port: SSBU_WATCH=1 with SSBU_LIVE's WATCH=<guest address, hex> (WATCHLEN=<bytes>, 8): that address only,
+     * to find the game function that writes a value found in memory (tools/dev/memscan.py finds it). */
+    hunt_len = 96;
+    if (gfx_live_watch()) { n = 1; hunt_wanted[0] = (LONG64)gfx_live_watch(); hunt_len = gfx_live_watch_len(); }
     for (LONG k = 0; k < n; k++) {
         u64 g = (u64)hunt_wanted[k];
         u8 *page = (u8 *)((uintptr_t)G2H(g) & ~(uintptr_t)4095);
@@ -434,13 +441,16 @@ static void hunt_scan(Cpu *c, const u64 args[8], void *ctx) {
         if (!dup) { hunt[nhunt].at = g; hunt[nhunt].page = page; nhunt++; }
     }
     if (!nhunt) { fflush(stdout); return; }
-    printf("[hunt] watching %d pages for 2 s\n", nhunt);
-    fflush(stdout);
-    hunt_until = rt_now_ns() + 2000000000ull;
+    if (!gfx_live_watch()) { printf("[hunt] watching %d pages for 2 s\n", nhunt); fflush(stdout); }
+    hunt_until = rt_now_ns() + (gfx_live_watch() ? 2900000000ull : 2000000000ull);
     for (int i = 0; i < nhunt; i++) hunt[i].armed = VirtualProtect(hunt[i].page, 4096, PAGE_READONLY, &hunt[i].old) != 0;
 }
 
+/* (PMD port: this game has no frame-end hook; the renderer calls this at each picture while SSBU_LIVE's WATCH is set) */
+void rt_watch_tick(void) { hunt_scan(NULL, NULL, NULL); }
+
 #else
+void rt_watch_tick(void) {}
 void camera_hunt_watch(u64 guest) { (void)guest; }   /* (SSBU_DEBUG_CAMERA_HUNT: Windows only, a research tool) */
 #endif
 
@@ -1128,6 +1138,7 @@ static LONG CALLBACK hunt_fault(EXCEPTION_POINTERS *e) {
     DWORD code = e->ExceptionRecord->ExceptionCode;
     if (code == EXCEPTION_SINGLE_STEP && hunt_rearm) {
         DWORD o;
+        if (hunt_was_at) { printf("[hunt]   %d -> %d\n", hunt_was, *(i32 *)hunt_was_at); fflush(stdout); hunt_was_at = NULL; }
         for (int i = 0; i < nhunt; i++)
             if (hunt[i].page == hunt_rearm && hunt[i].armed && !VirtualProtect(hunt_rearm, 4096, PAGE_READONLY, &o)) hunt[i].armed = 0;
         hunt_rearm = NULL;
@@ -1140,13 +1151,13 @@ static LONG CALLBACK hunt_fault(EXCEPTION_POINTERS *e) {
         DWORD o;
         VirtualProtect(hunt[i].page, 4096, hunt[i].old, &o);
         u8 *m = (u8 *)G2H(hunt[i].at);
-        if (a >= m && a < m + 96 && hunt_logged < 400) {
+        if (a >= m && a < m + hunt_len && hunt_logged < 400) {
             void *frames[16];
             int n = unwind(*e->ContextRecord, frames, 16);
             u64 key = 0;
             char line[1024];
             int l = snprintf(line, sizeof line, "[hunt] write to %#llx +%#x:", (unsigned long long)hunt[i].at, (unsigned)(a - m));
-            for (int k = 0, shown = 0; k < n && shown < 8 && l < (int)sizeof line - 64; k++) {
+            for (int k = 0, shown = 0; k < n && shown < (gfx_live_watch() ? 14 : 8) && l < (int)sizeof line - 64; k++) {
                 char d[64];
                 u64 gfn = guest_of_frame((u64)frames[k], k == 0);
                 if (!gfn) continue;
@@ -1156,8 +1167,9 @@ static LONG CALLBACK hunt_fault(EXCEPTION_POINTERS *e) {
             }
             int seen = 0;
             for (int s = 0; s < nseen; s++) seen |= hunt_seen[s] == key;
-            if (!seen && nseen < 64) {
-                hunt_seen[nseen++] = key;
+            if (gfx_live_watch()) { seen = 0; hunt_was_at = m; hunt_was = *(i32 *)m; }   /* (every write, with the number before and after) */
+            if (!seen && (nseen < 64 || gfx_live_watch())) {
+                if (nseen < 64) hunt_seen[nseen++] = key;
                 InterlockedIncrement(&hunt_logged);
                 printf("%s\n", line);
                 fflush(stdout);
@@ -2645,7 +2657,7 @@ int main(int argc, char **argv) {
     AddVectoredExceptionHandler(1, on_fault);
     int exit_report = exit_report_on();
     if (exit_report) { AddVectoredExceptionHandler(0, last_chance_first); SetUnhandledExceptionFilter(last_chance_unhandled); }
-    if (getenv("SSBU_DEBUG_CAMERA_HUNT")) { AddVectoredExceptionHandler(1, hunt_fault); frame_hook_add(FRAME_HOOK_END, 300, NULL, hunt_scan, NULL); }
+    if (getenv("SSBU_DEBUG_CAMERA_HUNT") || getenv("SSBU_WATCH")) { AddVectoredExceptionHandler(1, hunt_fault); frame_hook_add(FRAME_HOOK_END, 300, NULL, hunt_scan, NULL); }
     dump_helper_start();
 #else
     install_signals();

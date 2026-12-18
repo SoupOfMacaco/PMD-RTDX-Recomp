@@ -3882,6 +3882,9 @@ static ID3D11ShaderResourceView *upload_raw(int stage, u32 slot, const void *dat
  *   SHOT=<n>       a new number: the next picture shown is saved as <SSBU_CAPTURE>/shot_<n>.bmp
  *   PRESS=<n>:<button>   a new number: that button (hle_hid.c's names) is held for a quarter second */
 static int live_hold = -1;
+static volatile u64 live_watch; static volatile u32 live_watch_len = 8;   /* (SSBU_LIVE's WATCH=<hex guest address>, WATCHLEN: host.c's write tracer, with SSBU_WATCH=1) */
+u64 gfx_live_watch(void) { return live_watch; }
+u32 gfx_live_watch_len(void) { return live_watch_len; }
 static int live_streamlog, live_streamlog_seen; static u64 streamlog_frame;   /* (SSBU_LIVE's STREAMLOG=<new number>: the next frame's vertex stream uploads to the log) */
 static int live_reuse = -1, live_kept = -1, live_streams = -1, live_qcapture, live_shot, live_shot_done, live_press, live_frames, live_frames_done, live_frames_left;
 static volatile u64 live_buttons, live_buttons_until;
@@ -3890,6 +3893,7 @@ static void live_read(void) {
     static const char *path; static int asked; static FILETIME seen;
     if (!asked++) path = getenv("SSBU_LIVE");
     if (!path) return;
+    if (live_watch) { void rt_watch_tick(void); rt_watch_tick(); }
     WIN32_FILE_ATTRIBUTE_DATA fa;
     if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fa) || !CompareFileTime(&fa.ftLastWriteTime, &seen)) return;
     FILE *f = fopen(path, "r");
@@ -3907,6 +3911,8 @@ static void live_read(void) {
         else if (sscanf(line, "DRAWLOG=%d", &v) == 1) live_drawlog = v;
         else if (sscanf(line, "PRESSMS=%d", &v) == 1) live_press_ms = v;  /* how long a PRESS is held (250); before it in the file */
         else if (sscanf(line, "STREAMLOG=%d", &v) == 1) live_streamlog = v;
+        else if (!strncmp(line, "WATCH=", 6)) live_watch = strtoull(line + 6, NULL, 16);
+        else if (sscanf(line, "WATCHLEN=%d", &v) == 1) live_watch_len = (u32)v;
         else if (sscanf(line, "HOLD=%d", &v) == 1) live_hold = v;   /* 1: a picture is shown only between the game's frames (see d3d11_present) */
         else if (sscanf(line, "FRAMES=%d", &v) == 1) live_frames = v;   /* a new number: the next SSBU_CAPTURE_MAX pictures shown, one after the other, to <SSBU_CAPTURE>/p<n> */
         else if (sscanf(line, "PRESS=%d:%15[A-Z]", &v, name) == 2 && v != live_press) {
