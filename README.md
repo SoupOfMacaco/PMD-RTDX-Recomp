@@ -100,6 +100,7 @@ En otro equipo, otra gráfica u otro sistema no se ha probado nada: lo que funci
 - `tools/dev/draw_summary.py`: resumen de los dibujos de un fotograma; `SSBU_GFX_WINDOW_DRAWS=<n>` limita los dibujos sobre la ventana, para ver qué aporta cada uno.
 - `runtime/hle_fs.c`: quince funciones de `nn::fs` (lectura con opciones, renombrar, borrar y vaciar carpetas, confirmar varios montajes), a través del diario de guardado.
 - `runtime/ipc_vi.c`, `runtime/hle_env.c`: `SSBU_VI_SIZE` y `SSBU_HANDHELD`, para anunciar al juego otra pantalla (1280×720, modo portátil).
+- `runtime/hle_env.c`: `nn::oe::GetDefaultDisplayResolution` responde 1920×1080 (1280×720 en modo portátil). Medido el 18-dic: este juego no la llama y dibuja siempre a 1280×720, también en modo televisor y tras recibir los avisos de cambio de modo; la definición se sube con `render_scale` en `config\display.ini` (1.5 = 1920×1080 reales; 3 = 3840×2160 reducido a la pantalla).
 - `tools/dev/il2cpp_names.py`, `tools/dev/status_threads.py`, `tools/dev/romfs_get.py`: nombres de métodos C# por dirección, pilas de hilos con nombres, y extracción de archivos de los datos del juego.
 - `tools/update.py`: el camino exacto (base original más su actualización) ya no exige `data.arc`, un archivo propio del juego original.
 - `runtime/host.c`: la comprobación de versión espera el `main` de este juego (1.0.2); los informes de fallo incluyen los registros del juego (`guest registers`).

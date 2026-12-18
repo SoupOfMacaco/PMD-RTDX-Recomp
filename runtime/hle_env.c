@@ -115,6 +115,16 @@ HLE(_ZN2nn2oe44SetPerformanceModeChangedNotificationEnabledEb) { (void)c; }
 HLE(_ZN2nn2oe38SetUserInactivityDetectionTimeExtendedEb) { (void)c; }
 HLE(_ZN2nn2oe27SetPerformanceConfigurationEi) { (void)c; }
 HLE(_ZN2nn2oe18GetPerformanceModeEv) { c->x[0] = handheld() ? 0 : 1; }   /* Boost: docked, as GetOperationMode says */
+/* PMD port: the size of the screen the console draws to: the TV's 1920x1080 in its dock, its own
+ * 1280x720 out of it. The console's own code asks the applet service, which is not there.
+ * (Rescue Team DX never asks: it draws at 1280x720 whatever the mode, measured 18-Dec-2026.) */
+HLE(_ZN2nn2oe27GetDefaultDisplayResolutionEPiS1_) {
+    static int said;
+    int w = handheld() ? 1280 : 1920, h = handheld() ? 720 : 1080;
+    if (c->x[0]) *P(i32, c->x[0]) = w;
+    if (c->x[1]) *P(i32, c->x[1]) = h;
+    if (!said) { said = 1; fprintf(stderr, "[env] the game asks the screen's size: %dx%d\n", w, h); }
+}
 /* (where the console would keep a last message of a dying program: nothing reads it here, and the
  * console's own code writes it into a process structure that is not there) */
 HLE(_ZN2nn2os21SetDyingMessageRegionEmm) { (void)c; }
