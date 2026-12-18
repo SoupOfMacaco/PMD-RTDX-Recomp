@@ -991,6 +991,8 @@ static u32 f32_bits(float f) { u32 u; memcpy(&u, &f, 4); return u; }
 
 static void clear_channels(Surface *s, const float color[4], u32 mask);   /* (below: it draws) */
 static void forget_draw_state(void);
+static FILE *fp_file;
+static int fp_frame;
 static int draw_logging;   /* (below) */
 static void note_sampled(Surface *s);   /* (F4, below) */
 static void save_sampled(void);
@@ -1000,6 +1002,9 @@ void d3d11_clear(const u32 *regs, u32 arg) {
     if (draw_logging) save_sampled();
     gfx_stat_clears++;
     u32 rt = (arg >> 6) & 0xF;
+    if (fp_file)
+        fprintf(fp_file, "C F%d arg %x rt %llx zt %llx %ux%u depth %g scissor %x %x %x\n", fp_frame, arg, gpu_va_to_guest((u64)RT(rt & 7, 0) << 32 | RT(rt & 7, 1)),
+                gpu_va_to_guest((u64)regs[0x3F8] << 32 | regs[0x3F9]), regs[0x48A], regs[0x48B], f32_of(regs[0x364]), regs[M_SCISSOR(0)], regs[M_SCISSOR(0) + 1], regs[M_SCISSOR(0) + 2]);
     if (draw_logging)
         fprintf(stderr, "[draw] clear rt %u (%#llx %ux%u fmt %#x) channels %#x%s, zt %#llx: color %g %g %g %g depth %g stencil %#x\n", rt,
                 gpu_va_to_guest((u64)RT(rt & 7, 0) << 32 | RT(rt & 7, 1)), RT(rt & 7, 2), RT(rt & 7, 3), RT(rt & 7, 4), (arg >> 2) & 0xF,
@@ -3815,7 +3820,8 @@ u64 gfx_stat_reused, gfx_stat_reuse_compared;
  * a draw that are nearly all the same as before. (The lock held: writes come through kept_flush,
  * gfx_resident_written/flush and gfx_guest_wrote.) */
 #define WROTE_LOG 1024
-extern u64 gpu_stat_batches;   /* (gpu.c: submissions so far) */
+static int live_untouched_off;   /* (SSBU_LIVE's UNTOUCHED=0, a test: untouched_since never says yes) */
+extern u64 gpu_stat_batches;  /* (gpu.c: submissions so far) */
 typedef struct Wrote { u64 lo, hi; } Wrote;
 static Wrote wrote_log[WROTE_LOG];
 static u64 wrote_seq;   /* writes logged so far (an entry is never changed once there: a check
@@ -3843,6 +3849,7 @@ void d3d11_guest_wrote(u64 va, u64 bytes) {
 }
 /* Guest memory [g, g + size) as it was when write `since` was the next to come, in this submission? */
 static int untouched_since(u64 batch, u64 since, u64 g, u64 size) {
+    if (live_untouched_off) return 0;
     if (batch != gpu_stat_batches || wrote_seq - since > WROTE_LOG) return 0;
     for (u64 i = since; i < wrote_seq; i++)
         if (wrote_log[i % WROTE_LOG].lo < g + size && g < wrote_log[i % WROTE_LOG].hi) return 0;
@@ -3888,6 +3895,7 @@ static void live_read(void) {
         else if (sscanf(line, "STREAMS=%d", &v) == 1) live_streams = v;
         else if (sscanf(line, "QCAPTURE=%d", &v) == 1) live_qcapture = v;
         else if (sscanf(line, "SHOT=%d", &v) == 1) live_shot = v;
+        else if (sscanf(line, "UNTOUCHED=%d", &v) == 1) live_untouched_off = !v;
         else if (sscanf(line, "HOLD=%d", &v) == 1) live_hold = v;   /* 1: a picture is shown only between the game's frames (see d3d11_present) */
         else if (sscanf(line, "FRAMES=%d", &v) == 1) live_frames = v;   /* a new number: the next SSBU_CAPTURE_MAX pictures shown, one after the other, to <SSBU_CAPTURE>/p<n> */
         else if (sscanf(line, "PRESS=%d:%15[A-Z]", &v, name) == 2 && v != live_press) {
@@ -5676,6 +5684,20 @@ void motion_dispatch(u64 program);
 int motion_active(void);
 const void *motion_block(int compute, u32 bank, u32 tex_bank, u64 va, u32 size, void (*read)(u64, u32, void *));
 
+static FILE *fp_file;   /* (a test, see the draw: each draw's guest data as hashes) */
+static int fp_frame, fp_draw;
+static u32 fp_hash(u64 va, u64 size) {
+    static u8 *buf; static u64 cap;
+    if (!size) return 0;
+    if (size > (16u << 20)) size = 16u << 20;
+    if (size + 8 > cap) { cap = size + 8; buf = realloc(buf, cap); }
+    read_gpu(va, (u32)size, buf);
+    memset(buf + size, 0, 8);
+    u64 h = 1469598103934665603ull;
+    for (u64 i = 0; i < size; i += 8) { u64 w; memcpy(&w, buf + i, 8); h = (h ^ w) * 0x100000001b3ull; }
+    return (u32)(h ^ h >> 32);
+}
+
 static void bind_resources(const u32 *regs, const CbBinding cb[STAGES][18], int stage, const Shader *s, DrawParams *params) {
     int mstage = stage == SHADER_VERTEX ? STAGE_VERTEX : STAGE_FRAGMENT;
     ID3D11ShaderResourceView *srv[18] = {0};
@@ -6357,6 +6379,9 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
         u32 st = regs[M_VERTEX_STREAM(j)];
         u64 start = (u64)regs[M_VERTEX_STREAM(j) + 1] << 32 | regs[M_VERTEX_STREAM(j) + 2];
         u64 limit = (u64)regs[M_VERTEX_STREAM_LIMIT(j)] << 32 | regs[M_VERTEX_STREAM_LIMIT(j) + 1];
+        /* (PMD port) The draw's base instance moves where a per-instance stream is read from, and nothing else:
+         * the stream starts that many elements in. (params.base.y is the instance's number alone, see below.) */
+        if (start && (regs[M_VERTEX_STREAM_INSTANCED(j)] & 1)) start += (u64)regs[M_GLOBAL_BASE_INSTANCE] * (st & 0xFFF);
         params.attr[n][0] = fmt;
         params.attr[n][1] = st & 0xFFF;
         params.attr[n][2] = regs[M_VERTEX_STREAM_INSTANCED(j)] & 1 ? (regs[M_VERTEX_STREAM(j) + 3] ? regs[M_VERTEX_STREAM(j) + 3] : 1) : 0;
@@ -6414,7 +6439,13 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
     }
     set_srvs(SHADER_VERTEX, 18, 32, vsrv);
     params.base[0] = indexed ? regs[M_GLOBAL_BASE_VERTEX] : 0;   /* (an indexed draw's: the vertex program adds it, gpu_shader.c put_fetch) */
-    params.base[1] = regs[M_GLOBAL_BASE_INSTANCE] + instance_counter;
+    /* (PMD port) The instance's number as the vertex program reads it (attribute 0x2F8) does not include the draw's
+     * base instance: on the console, as in OpenGL, the base instance only moves the per-instance vertex streams
+     * (done above). Unity draws each group of one instancing table with the group's first entry as the base
+     * instance and adds that entry's number itself (unity_BaseInstanceID), so with the base counted in here every
+     * group but the first read other objects' transforms or past the table's end: stray triangles in the depth
+     * pass and the shadow map - a dungeon's false, flickering hatched shadows - and scenery in the wrong places. */
+    params.base[1] = instance_counter;
 
     draw_reads_wide = 0;
     depth_sampled_now = NULL;
@@ -6440,6 +6471,68 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
         if (cam_hunt_draw) budget--;
     }
     bind_resources(regs, cb, SHADER_VERTEX, vs, &params);
+    if (fp_file) {   /* (SSBU_LIVE's QCAPTURE, a test: what this draw reads from the guest, as hashes, to q<n>/fp.txt) */
+        fprintf(fp_file, "F%d D%d vs %016llx ps %016llx rt %p ix %d n %u base %d inst %u", fp_frame, fp_draw++, (unsigned long long)vs->hash,
+                (unsigned long long)(ps ? ps->hash : 0), (void *)rts[0], indexed, indexed ? regs[M_DRAW_INDEX_COUNT] : regs[M_VERTEX_ARRAY_COUNT],
+                (int)params.base[0], params.base[1]);
+        fprintf(fp_file, " bg %x gbi %x", begin, regs[M_GLOBAL_BASE_INSTANCE]);
+        fprintf(fp_file, " zt %llx dsv %p vp %g,%g,%g,%g zs %d,%d,%d bias %x,%x,%x cull %x,%x,%x", gpu_va_to_guest((u64)regs[0x3F8] << 32 | regs[0x3F9]), (void *)dsv,
+                cur.vp.TopLeftX, cur.vp.TopLeftY, cur.vp.Width, cur.vp.Height, dd.DepthEnable, dd.DepthWriteMask, dd.DepthFunc,
+                regs[M_POLYGON_OFFSET_FILL_ENABLE], regs[M_SLOPE_SCALE_DEPTH_BIAS], regs[M_DEPTH_BIAS], regs[0x56B], regs[M_DEPTH_BIAS_CLAMP], regs[0x648]);
+        u32 seen = 0;
+        for (u32 n = 0; n < 32; n++) {
+            if (!(vs->info.inputs >> n & 1) || !params.attr[n][3]) continue;
+            u32 j = regs[M_VERTEX_ATTRIBUTE(n)] & 0x1F;
+            if (seen >> j & 1) continue;
+            seen |= 1u << j;
+            u64 start = (u64)regs[M_VERTEX_STREAM(j) + 1] << 32 | regs[M_VERTEX_STREAM(j) + 2];
+            u64 limit = (u64)regs[M_VERTEX_STREAM_LIMIT(j)] << 32 | regs[M_VERTEX_STREAM_LIMIT(j) + 1];
+            u64 size = limit >= start ? limit - start + 1 : 0;
+            fprintf(fp_file, " s%u:%llx+%llx=%08x", j, (unsigned long long)start, (unsigned long long)size, fp_hash(start, size));
+        }
+        for (int st = 0; st < 2; st++) {
+            const Shader *s = st ? ps : vs;
+            int ms = st ? STAGE_FRAGMENT : STAGE_VERTEX;
+            if (!s) continue;
+            for (u32 b = 0; b < 18; b++) {
+                if (!(s->info.cbuf_mask >> b & 1) || !cb[ms][b].address) continue;
+                u32 size = cb[ms][b].size;
+                if (size > 0x10000) size = 0x10000;
+                if (size > s->info.cbuf_extent[b]) size = s->info.cbuf_extent[b];
+                fprintf(fp_file, " %c%u:%llx+%x=%08x", st ? 'p' : 'v', b, (unsigned long long)cb[ms][b].address, size, fp_hash(cb[ms][b].address, size));
+            }
+        }
+        if (indexed) {
+            u32 fmt = regs[M_INDEX_BUFFER + 4], isz = fmt == 0 ? 1 : fmt == 1 ? 2 : 4;
+            u64 va = ((u64)regs[M_INDEX_BUFFER] << 32 | regs[M_INDEX_BUFFER + 1]) + (u64)regs[M_INDEX_BUFFER + 5] * isz;
+            u64 bytes = (u64)regs[M_DRAW_INDEX_COUNT] * isz;
+            fprintf(fp_file, " i:%llx+%llx=%08x", (unsigned long long)va, (unsigned long long)bytes, fp_hash(va, bytes));
+        }
+        fputc('\n', fp_file);
+        int dn = fp_draw - 1;
+        static const char *full; static int full_read;   /* SSBU_FP_FULL=<draw>[,<draw>...]: those draws' banks in full */
+        if (!full_read++) full = getenv("SSBU_FP_FULL");
+        int in_full = 0;
+        for (const char *p = full; p && *p; p = strchr(p, ',') ? strchr(p, ',') + 1 : "") if (atoi(p) == dn) in_full = 1;
+        if (in_full) {
+            for (int st = 0; st < 2; st++) {
+                const Shader *s = st ? ps : vs;
+                int ms = st ? STAGE_FRAGMENT : STAGE_VERTEX;
+                if (!s) continue;
+                for (u32 b = 0; b < 18; b++) {
+                    if (!(s->info.cbuf_mask >> b & 1) || !cb[ms][b].address) continue;
+                    u32 size = cb[ms][b].size, w[128];
+                    if (size > s->info.cbuf_extent[b]) size = s->info.cbuf_extent[b];
+                    if (size > sizeof w) size = sizeof w;
+                    memset(w, 0, sizeof w);
+                    read_gpu(cb[ms][b].address, size, w);
+                    fprintf(fp_file, "X F%d D%d %c%u", fp_frame, dn, st ? 'p' : 'v', b);
+                    for (u32 i = 0; i < (size + 3) / 4; i++) fprintf(fp_file, " %08x", w[i]);
+                    fputc('\n', fp_file);
+                }
+            }
+        }
+    }
     if (zsf && depth_sampled_now == zsf && dsv == zsf->dsv && depth_read_only && zsf->dsv_ro) {
         /* the first such draw: its depth texture was refused while the target was writable */
         zsf->sampled_bound = 1;
@@ -6820,12 +6913,19 @@ void d3d11_capture_at_queue(void) {
     }
     static int phase;
     if (live_qcapture != phase) { phase = live_qcapture; count = 0; }
-    if (!on || count >= most || rt_now_ns() < after || (getenv("SSBU_LIVE") && !phase) || !enter()) return;
+    if (!on || count >= most || rt_now_ns() < after || (getenv("SSBU_LIVE") && !phase) || !enter()) {
+        if (fp_file && on && (count >= most || !phase) && enter()) { fclose(fp_file); fp_file = NULL; leave(); }
+        return;
+    }
     char sub[1100];
     if (phase) snprintf(sub, sizeof sub, "%s/q%d", dir, phase);
     else snprintf(sub, sizeof sub, "%s/q", dir);
     CreateDirectoryA(sub, NULL);
     capture_surfaces(sub, count++);
+    if (!count || fp_frame > count) { if (fp_file) fclose(fp_file); fp_file = NULL; }
+    if (count == 1 && fp_file) { fclose(fp_file); fp_file = NULL; }
+    if (!fp_file) { char fpn[1200]; snprintf(fpn, sizeof fpn, "%s/fp.txt", sub); fp_file = fopen(fpn, "w"); }
+    fp_frame = count; fp_draw = 0;
     forget_draw_state();
     leave();
 }

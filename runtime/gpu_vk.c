@@ -5416,6 +5416,8 @@ static void vk_draw_(const u32 *regs, const CbBinding cb[STAGES][18], int indexe
         u32 st = regs[M_VERTEX_STREAM(j)];
         u64 start = (u64)regs[M_VERTEX_STREAM(j) + 1] << 32 | regs[M_VERTEX_STREAM(j) + 2];
         u64 limit = (u64)regs[M_VERTEX_STREAM_LIMIT(j)] << 32 | regs[M_VERTEX_STREAM_LIMIT(j) + 1];
+        /* (PMD port, as in gpu_d3d11.c: the base instance only moves the per-instance streams; not tested on Vulkan) */
+        if (start && (regs[M_VERTEX_STREAM_INSTANCED(j)] & 1)) start += (u64)regs[M_GLOBAL_BASE_INSTANCE] * (st & 0xFFF);
         params.attr[n][0] = fmt;
         params.attr[n][1] = st & 0xFFF;
         params.attr[n][2] = regs[M_VERTEX_STREAM_INSTANCED(j)] & 1 ? (regs[M_VERTEX_STREAM(j) + 3] ? regs[M_VERTEX_STREAM(j) + 3] : 1) : 0;
@@ -5448,7 +5450,7 @@ static void vk_draw_(const u32 *regs, const CbBinding cb[STAGES][18], int indexe
         vb.vb[n] = stream_view[j] = upload(start, (u32)size);
     }
     params.base[0] = indexed ? regs[M_GLOBAL_BASE_VERTEX] : 0;   /* (an indexed draw's: the vertex program adds it, gpu_shader.c put_fetch) */
-    params.base[1] = regs[M_GLOBAL_BASE_INSTANCE] + instance_counter;
+    params.base[1] = instance_counter;   /* (PMD port: the instance's number, without the base instance: see gpu_d3d11.c) */
     PHASE(3);
     if (gpu_time_ms > 0) memset(draw_tex, 0, sizeof draw_tex);
     if (motion_active()) {   /* (gpu_motion.c: the draw, known by what it draws) */
