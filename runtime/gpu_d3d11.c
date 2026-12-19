@@ -4071,6 +4071,59 @@ whole:
     return e->srv;
 }
 
+/* PMD port: index buffers kept on the GPU, as the vertex streams above. The ring below takes a draw's indices again
+ * unless they are the last indexed draw's: Unity draws each mesh in several passes (depth, shadows, colour, outline)
+ * between other meshes, so nearly every draw sent its indices again - 7 MB a frame in the town (570 draws, 48 frames
+ * a second with the GPU thread at 15 ms). Here they are sent once into a buffer of their own, used from its start,
+ * and compared with the guest's when a later submission draws from them. SSBU_INDEX_CACHE=0: off. */
+#define KIX_SETS 256
+#define KIX_WAYS 4
+typedef struct KeptIndex { u64 va; u32 bytes, cap; ID3D11Buffer *buf; u8 *copy; u64 batch, seq, used; } KeptIndex;
+static KeptIndex kept_indices[KIX_SETS][KIX_WAYS];
+static u64 kept_index_clock;
+static ID3D11Buffer *kept_index(u64 va, u32 bytes) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("SSBU_INDEX_CACHE"); on = !(e && *e == '0'); }
+    if (!on || bytes < 64 || bytes > (8u << 20)) return NULL;
+    u64 g = gpu_va_contig(va, bytes);
+    if (!g) return NULL;
+    const u8 *src = P(const u8, g);
+    KeptIndex *set = kept_indices[((va >> 4) ^ (va >> 13) ^ bytes) % KIX_SETS], *e = NULL, *old = &set[0];
+    for (u32 i = 0; i < KIX_WAYS; i++) {
+        if (set[i].buf && set[i].va == va && set[i].bytes == bytes) { e = &set[i]; break; }
+        if (set[i].used < old->used) old = &set[i];
+    }
+    if (e) {
+        e->used = ++kept_index_clock;
+        if (untouched_since(e->batch, e->seq, g, bytes) || !memcmp(src, e->copy, bytes)) {
+            e->batch = gpu_stat_batches; e->seq = wrote_seq;
+            gfx_stat_reused++;
+            return e->buf;
+        }
+    } else e = old;
+    u32 padded = (bytes + 15) & ~15u;
+    if (e->cap < padded) {
+        if (e->buf) bury(e->buf);   /* (it may be bound) */
+        free(e->copy);
+        *e = (KeptIndex){0};
+        u32 cap = 1024;
+        while (cap < padded) cap *= 2;
+        D3D11_BUFFER_DESC bd = {cap, D3D11_USAGE_DEFAULT, D3D11_BIND_INDEX_BUFFER, 0, 0, 0};
+        if (FAILED(ID3D11Device_CreateBuffer(dev, &bd, NULL, &e->buf))) { e->buf = NULL; return NULL; }
+        if (!(e->copy = malloc(cap))) { ID3D11Buffer_Release(e->buf); *e = (KeptIndex){0}; return NULL; }
+        e->cap = cap;
+    }
+    memcpy(e->copy, src, bytes);   /* (the copy first: what was uploaded is what is compared with) */
+    if (padded > bytes) memset(e->copy + bytes, 0, padded - bytes);
+    D3D11_BOX all = {0, 0, 0, padded, 1, 1};
+    ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)e->buf, 0, &all, e->copy, 0, 0);
+    e->va = va; e->bytes = bytes;
+    e->batch = gpu_stat_batches; e->seq = wrote_seq;
+    e->used = ++kept_index_clock;
+    gfx_stat_upload_bytes += padded;
+    return e->buf;
+}
+
 static ID3D11ShaderResourceView *upload_gpu(int stage, u32 slot, u64 va, u32 size) {
     if (stage == SHADER_VERTEX && slot >= 18 && slot < 96) {
         if (live_streamlog != live_streamlog_seen) { live_streamlog_seen = live_streamlog; streamlog_frame = gfx_stat_presented + 1; }
@@ -6730,6 +6783,8 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
                     (untouched_since(last_ix.batch, last_ix.seq, ig, bytes) || !memcmp(isrc, last_ix.copy, bytes));
         if (again) { last_ix.batch = gpu_stat_batches; last_ix.seq = wrote_seq; }
         if (again) { index_first = last_ix.first; gfx_stat_reused++; }
+        ID3D11Buffer *kib = !again && isz != 1 ? kept_index(va, bytes) : NULL;   /* (a buffer of their own: from its start) */
+        if (kib) { index_first = 0; again = 1; }   /* (nothing goes to the ring) */
         if (!again && bytes > index_cap) {
             if (index_buffer) bury(index_buffer);
             index_cap = 4u << 20;
@@ -6774,9 +6829,10 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
             ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)index_buffer, 0);
         }
         DXGI_FORMAT ifmt = isz == 4 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
-        if (cur.ib != index_buffer || cur.ib_format != ifmt) {
-            ID3D11DeviceContext_IASetIndexBuffer(ctx, index_buffer, ifmt, 0);
-            cur.ib = index_buffer;
+        ID3D11Buffer *ib_now = kib ? kib : index_buffer;
+        if (cur.ib != ib_now || cur.ib_format != ifmt) {
+            ID3D11DeviceContext_IASetIndexBuffer(ctx, ib_now, ifmt, 0);
+            cur.ib = ib_now;
             cur.ib_format = ifmt;
         }
     }
