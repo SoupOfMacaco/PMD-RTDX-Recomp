@@ -219,7 +219,15 @@ static u32 ctrl(u32 nr, u64 a, u32 request) {
          * form too - it then has nothing to wait for). A timeout past a few seconds is taken
          * as none being meant: whatever is wrong, the game goes on rather than hanging. */
         if (gpu_threaded() && gpu_syncpt_reached(gpu_syncpt_load(&gpu_syncpt_max[id]), value) && !gpu_syncpt_reached(gpu_syncpt_read(id), value)) {
-            if (!gpu_syncpt_wait(id, value, timeout && timeout < 5000 ? timeout : 5000)) {
+            static u64 waits, waited_ns; static int log_waits = -1;   /* SSBU_NV_WAITLOG: how long the game waits here for the GPU thread */
+            if (log_waits < 0) log_waits = getenv("SSBU_NV_WAITLOG") != NULL;
+            u64 t0 = log_waits ? rt_now_ns() : 0;
+            int reached = gpu_syncpt_wait(id, value, timeout && timeout < 5000 ? timeout : 5000);
+            if (log_waits) {
+                waited_ns += rt_now_ns() - t0;
+                if (++waits % 300 == 0) { fprintf(stderr, "[nvdrv] 300 fence waits: %.2f ms each (sync point %u, timeout %u)\n", waited_ns / 300 / 1e6, id, timeout); waited_ns = 0; }
+            }
+            if (!reached) {
                 if (timeout && timeout < 5000) return NV_TIMEOUT;
                 static int warned;
                 if (warned++ < 4) fprintf(stderr, "[nvdrv] sync point %u: still short of %u after 5 s - going on\n", id, value);

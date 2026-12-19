@@ -3975,10 +3975,21 @@ static ID3D11ShaderResourceView *kept_stream(u64 va, u32 size) {
          * score of draws a frame, each after a few hundred new bytes - uploaded whole each time, 23 MB a frame and
          * 44 frames a second in a room of the second dungeon. Only the pieces that changed are sent. */
         u32 lo = size, hi = 0;
-        if (!streams_pieces()) { if (memcmp(src, e->copy, size)) { lo = 0; hi = size; } }
-        else for (u32 o = 0; o < size; o += STREAMS_PIECE) {
-            u32 n = size - o < STREAMS_PIECE ? size - o : STREAMS_PIECE;
-            if (memcmp(src + o, e->copy + o, n)) { if (lo == size) lo = o; hi = o + n; }
+        if (!streams_pieces()) { if (memcmp(src, e->copy, size)) { lo = 0; hi = size; } goto compared; }
+        /* (each run of changed pieces on its own: a 6.4 MB buffer of the second dungeon changes in two small places
+         * 6 MB apart every frame, and one range over both was 6 MB uploaded a frame) */
+        u32 run = size, sent = 0;   /* (run: where the run of changed pieces being gathered starts; size: none) */
+        for (u32 o = 0; o < size + STREAMS_PIECE; o += STREAMS_PIECE) {   /* (one turn past the end closes the last run) */
+            u32 n = o >= size ? 0 : size - o < STREAMS_PIECE ? size - o : STREAMS_PIECE;
+            int differs = n && memcmp(src + o, e->copy + o, n);
+            if (differs) { if (run == size) run = o; if (lo == size) lo = o; hi = o + n; continue; }
+            if (run == size) continue;
+            u32 end = (o < size ? o : size), up = (end + 15) & ~15u;   /* (the copy has room and zeros to the padded size) */
+            memcpy(e->copy + run, src + run, end - run);
+            D3D11_BOX box = {run, 0, 0, up, 1, 1};
+            ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)e->buf, 0, &box, e->copy + run, 0, 0);
+            sent += up - run;
+            run = size;
         }
         if (lo == size) {
             e->batch = gpu_stat_batches;
@@ -3987,17 +3998,20 @@ static ID3D11ShaderResourceView *kept_stream(u64 va, u32 size) {
             return e->srv;
         }
         if (streamlog_frame == gfx_stat_presented)
-            fprintf(stderr, "[streams] changed %#llx + %#x: pieces %#x..%#x\n", (unsigned long long)va, size, lo, hi);
-        if (!streams_pieces()) goto whole;
-        hi = (hi + 15) & ~15u;   /* (lo is a multiple of 4 KB; the copy has room and zeros to the padded size) */
-        memcpy(e->copy + lo, src + lo, (hi < size ? hi : size) - lo);
-        D3D11_BOX box = {lo, 0, 0, hi, 1, 1};
-        ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)e->buf, 0, &box, e->copy + lo, 0, 0);
+            fprintf(stderr, "[streams] changed %#llx + %#x: pieces %#x..%#x, %#x bytes sent\n", (unsigned long long)va, size, lo, hi, sent);
         e->batch = gpu_stat_batches; e->seq = wrote_seq;
         gfx_stat_streams_uploaded++;
-        gfx_stat_upload_bytes += hi - lo;
-        gfx_stat_upload_kind[1] += hi - lo;
+        gfx_stat_upload_bytes += sent;
+        gfx_stat_upload_kind[1] += sent;
         return e->srv;
+    compared:
+        if (lo == size) {
+            e->batch = gpu_stat_batches;
+            e->seq = wrote_seq;
+            gfx_stat_streams_reused++;
+            return e->srv;
+        }
+        goto whole;
     } else {
         e = old;
         if (streamlog_frame == gfx_stat_presented)
