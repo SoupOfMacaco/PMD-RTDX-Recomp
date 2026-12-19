@@ -93,6 +93,7 @@ typedef struct Surface {
     ID3D11ShaderResourceView *srv;
     ID3D11ShaderResourceView *srv_other;  /* 8-bit colour: the other reading of the bytes (sRGB / plain) */
     u64 used;
+    u64 used_frame;                       /* the picture (gfx_stat_presented) it was last asked for in: see d3d11_surface_pixels */
 } Surface;
 
 static Surface surfaces[2048];
@@ -331,14 +332,14 @@ static Surface *surface(u64 guest, u32 width, u32 height, u32 format, int depth)
         Surface *s = &surfaces[i];
         if (!s->tex) { if (!free_slot) free_slot = s; continue; }
         if (s->guest == guest && s->depth == depth) {
-            if (s->width == width && s->height == height && s->format == format) { s->used = ++tick; return s; }
+            if (s->width == width && s->height == height && s->format == format) { s->used = ++tick; s->used_frame = gfx_stat_presented; return s; }
             DXGI_FORMAT now = depth ? DXGI_FORMAT_UNKNOWN : color_format(format);
             if (s->width == width && s->height == height && now != DXGI_FORMAT_UNKNOWN && storage_of(now) == s->storage) {
                 bury(s->rtv); bury(s->srv); bury(s->srv_other);   /* the same bytes, now sRGB or plain: new views (the old may be bound) */
                 s->rtv = NULL; s->srv = NULL; s->srv_other = NULL;
                 make_views(s, now);
                 s->format = format;
-                s->used = ++tick;
+                s->used = ++tick; s->used_frame = gfx_stat_presented;
                 return s;
             }
             if (gfx_debug() & 16) fprintf(stderr, "[gfx] surface at %#llx: was %ux%u fmt %#x%s, now %ux%u fmt %#x%s\n", (unsigned long long)guest, s->width, s->height, s->format, s->depth ? " depth" : "", width, height, format, depth ? " depth" : "");
@@ -372,7 +373,7 @@ static Surface *surface(u64 guest, u32 width, u32 height, u32 format, int depth)
     s->hw = hw; s->hh = hh;
     s->sx = (float)hw / (float)width; s->sy = (float)hh / (float)height;
     s->wide = wide;
-    s->used = ++tick;
+    s->used = ++tick; s->used_frame = gfx_stat_presented;
     if (gfx_debug() & 16) fprintf(stderr, "[gfx] surface new at %#llx: %ux%u fmt %#x%s\n", (unsigned long long)guest, width, height, format, depth ? " depth" : "");
     return s;
 }
@@ -3889,6 +3890,8 @@ static int live_streamlog, live_streamlog_seen; static u64 streamlog_frame;   /*
 static int live_reuse = -1, live_kept = -1, live_streams = -1, live_qcapture, live_shot, live_shot_done, live_press, live_frames, live_frames_done, live_frames_left;
 static volatile u64 live_buttons, live_buttons_until;
 u64 gfx_live_buttons(void) { return rt_now_ns() < live_buttons_until ? live_buttons : 0; }
+static volatile int live_sx, live_sy;   /* (PRESS=<n>:SUP / SDOWN / SLEFT / SRIGHT: the left stick held that way; the game's menus move by it, not by the d-pad) */
+void gfx_live_stick(int *lx, int *ly) { if (rt_now_ns() < live_buttons_until && (live_sx || live_sy)) { *lx = live_sx; *ly = live_sy; } }
 static void live_read(void) {
     static const char *path; static int asked; static FILETIME seen;
     if (!asked++) path = getenv("SSBU_LIVE");
@@ -3920,6 +3923,10 @@ static void live_read(void) {
         else if (sscanf(line, "PRESS=%d:%15[A-Z]", &v, name) == 2 && v != live_press) {
             static const char *const B[] = {"A", "B", "X", "Y", "LSTICK", "RSTICK", "L", "R", "ZL", "ZR", "PLUS", "MINUS", "LEFT", "UP", "RIGHT", "DOWN"};
             live_press = v;
+            live_buttons = 0;
+            live_sx = !strcmp(name, "SLEFT") ? -32767 : !strcmp(name, "SRIGHT") ? 32767 : 0;
+            live_sy = !strcmp(name, "SDOWN") ? -32767 : !strcmp(name, "SUP") ? 32767 : 0;
+            if (live_sx || live_sy) live_buttons_until = rt_now_ns() + (u64)live_press_ms * 1000000ull;
             for (int b = 0; b < 16; b++)
                 if (!strcmp(name, B[b])) { live_buttons = 1ull << b; live_buttons_until = rt_now_ns() + (u64)live_press_ms * 1000000ull; }
         }
@@ -7562,6 +7569,16 @@ int d3d11_surface_pixels(u64 guest, u32 *width, u32 *height, u8 **pixels) {
                      s->storage == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || s->storage == DXGI_FORMAT_B8G8R8A8_UNORM ||
                      s->storage == DXGI_FORMAT_B8G8R8A8_TYPELESS || s->storage == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
     if (!four) { leave(); return 0; }
+    /* PMD port: only a picture drawn or sampled in this frame or the two before. A surface stays known long after its
+     * memory went to something else: Unity copied a buffer out of where a 1024x512 target had been, every frame of a
+     * dungeon, and each copy read that old picture back first (8 ms a frame, 42 frames a second) - into memory that
+     * now holds the buffer. */
+    if (gfx_stat_presented - s->used_frame > 2) {
+        static int told;
+        if (told++ < 4) fprintf(stderr, "[gfx] the %ux%u picture at %#llx is not read back: last used %llu pictures ago\n", s->width, s->height,
+                                (unsigned long long)guest, (unsigned long long)(gfx_stat_presented - s->used_frame));
+        leave(); return 0;
+    }
     forget_draw_state();
     D3D11_TEXTURE2D_DESC td;
     ID3D11Texture2D_GetDesc(s->tex, &td);
