@@ -3911,6 +3911,8 @@ static void live_read(void) {
         else if (sscanf(line, "DRAWLOG=%d", &v) == 1) live_drawlog = v;
         else if (sscanf(line, "PRESSMS=%d", &v) == 1) live_press_ms = v;  /* how long a PRESS is held (250); before it in the file */
         else if (sscanf(line, "STREAMLOG=%d", &v) == 1) live_streamlog = v;
+        else if (sscanf(line, "PROFILE=%d", &v) == 1) { static int done; if (v != done) { done = v; profile_start(10.0); } }   /* a new number: a 10 s sampling profile */
+        else if (!strncmp(line, "SCALE=", 6)) { static float was; float x = (float)atof(line + 6); if (x >= 0.5f && x <= 4 && x != was) { was = x; display_set_render_scale(x); } }
         else if (!strncmp(line, "WATCH=", 6)) live_watch = strtoull(line + 6, NULL, 16);
         else if (sscanf(line, "WATCHLEN=%d", &v) == 1) live_watch_len = (u32)v;
         else if (sscanf(line, "HOLD=%d", &v) == 1) live_hold = v;   /* 1: a picture is shown only between the game's frames (see d3d11_present) */
