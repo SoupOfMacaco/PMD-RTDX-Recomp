@@ -5100,6 +5100,18 @@ static ID3D11ShaderResourceView *get_texture(const u32 *tic, u32 shader_type, fl
         Surface *s = &surfaces[i];
         if (!s->tex || s->guest != g || !s->srv) continue;
         if (s->depth && (!depth_sampling || !depth_tic || !ok || s->width != d.width || s->height != d.height)) continue;
+        /* PMD port: a colour picture drawn here long ago is not the texture when the header describes something else -
+         * another size, or a block-compressed format. A surface stays known after its memory goes to other things:
+         * hours into a session a character's portrait in a dialogue was the white outline buffer once drawn at its
+         * address. (A picture drawn in this frame or the two before is taken as before, whatever the header says;
+         * so is one the 2D engine filled from memory, which no draw went into.) */
+        if (!s->depth && ok && s->first_frame && gfx_stat_presented - s->used_frame > 2 && (u64)s->width * s->height >= 4096 &&   /* (not the small tables Unity fills by 2D copies) */
+            (s->width != d.width || s->height != d.height || d.bw > 1 || d.bh > 1)) {
+            static u32 told;
+            if (told++ < 8) fprintf(stderr, "[gfx] the %ux%u picture once drawn at %#llx is not this %ux%u texture (format %#x): the game's bytes are read\n",
+                                    s->width, s->height, (unsigned long long)g, d.width, d.height, d.format);
+            continue;
+        }
         if (!rt || s->used > rt->used) rt = s;
     }
     if (rt && draw_logging) note_sampled(rt);
